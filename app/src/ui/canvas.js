@@ -1,0 +1,849 @@
+// Lienzo de tinta y objetos sobre una página (o sobre una página de PDF), en puntos como en iPad y Mac.
+import { TEMPLATES, templateFile, templateName } from './designs.js';
+import * as M from '../core/model.js';
+import { samples, apply, decodeDrawing, encodeDrawing } from '../core/ink.js';
+import { editImage } from './extras.js';
+import * as S from '../core/shapes.js';
+import { outlineOf, touches, snap, straight, nibFactors, nibPressure, neighbor, connectorShape, sheetPoints } from '../core/connect.js';
+import { tools, toolPalette, pen, inkType, quickMenu, ERASERS } from './pens.js';
+export { tools, toolPalette };
+import { vaultOf } from '../core/vault.js';
+import { stickerCatalog, saveSticker, recentImage } from './stickers.js';
+import { imported, importFont } from './fonts.js';
+import { insertDocument, refusesDocuments, FILE_LINK } from './documents.js';
+import { originalItems } from './editing.js';
+import { store, device, changed, update } from './store.js';
+import { h, t, es, menu, ask, sheet, blobURL, toast } from './ui.js';
+import { PRO_TEMPLATES, requirePro, unlocked } from './pro.js';
+
+export const SHAPES = ['rectangle', 'rounded', 'ellipse', 'triangle', 'diamond', 'pentagon', 'hexagon', 'star', 'line', 'arrow'];
+export const ELEMENT_COLORS = ['FFE27A', 'FFB3B3', 'B5E8B0', '7BB6F0', 'D9B8FF', '1C1C1E', 'D7263D', '1D5FD1'];
+const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+const dark = () => {
+  const theme = document.documentElement.dataset.theme;
+  return (theme === 'dark' || (theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)) && !store.settings.whitePaper;
+};
+
+/** El color de papel manda sobre el tema. */
+const darkPaper = tint => (tint ? tint === 'dark' : dark());
+
+/** En modo oscuro PencilKit aclara la tinta oscura y oscurece la clara. */
+function css([r, g, b], alpha, invert) {
+  if (invert && Math.max(r, g, b) - Math.min(r, g, b) < 0.15) [r, g, b] = [1 - r, 1 - g, 1 - b];
+  return `rgba(${r * 255 | 0},${g * 255 | 0},${b * 255 | 0},${alpha})`;
+}
+
+/** `invert` solo al pintar en pantalla sobre papel oscuro; lo exportado y los PDF van sobre blanco. */
+export function drawStroke(ctx, stroke, invert = false) {
+  const pts = stroke.samples ?? (stroke.samples = samples(stroke));
+  if (!pts.length) return;
+  const type = stroke.ink.type;
+  const marker = type === 'marker';
+  ctx.save();
+  ctx.strokeStyle = ctx.fillStyle = css(stroke.ink.color, 1, invert);
+  ctx.globalAlpha = stroke.ink.alpha * (marker ? 0.45 : type === 'pencil' ? 0.75 : type === 'watercolor' ? 0.4 : pts[0].opacity);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  if (marker || type === 'watercolor' || pts.every(p => Math.abs(p.width - pts[0].width) < 0.2)) {
+    ctx.lineWidth = pts[0].width;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (const p of pts) ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+  } else {
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineWidth = (pts[i - 1].width + pts[i].width) / 2;
+      ctx.beginPath();
+      ctx.moveTo(pts[i - 1].x, pts[i - 1].y);
+      ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+export function paperPattern(paper, lineScale = 1) {
+  if (!paper) return null;
+  const side = 32;
+  const wide = ['cornell', 'legal', 'singleColumn', 'columnMix', 'twoColumns', 'leftColumn', 'rightColumn', 'threeColumns', 'accounting'];
+  const [w, ht] = wide.includes(paper) ? [2048, side] : ({ music: [side, 96], isometric: [side, 56], narrow: [side, 24], squared: [64, 64],
+    monthly: [800, 1120], weekly: [800, 1120], monthlyNotes: [800, 1120], weeklyColumns: [800, 1120], guitarScore: [side, 168], guitarTab: [side, 100] }[paper] ?? [side, side]);
+  const line = 'rgba(128,128,140,0.28)';
+  const r = (x, y, a, b, fill = line) => `<rect x="${x}" y="${y}" width="${a}" height="${b}" fill="${fill}"/>`;
+  const up = (x, y, b) => r(x, y, 1, b), flat = (x, y, a) => r(x, y, a, 1);
+  const count = (n, of) => Array.from({ length: n }, (_, i) => of(i)).join('');
+  let body = r(0, ht - 1, w, 1);
+  if (paper === 'grid') body += r(side - 1, 0, 1, side);
+  if (paper === 'squared') body += r(w - 1, 0, 1, ht);
+  if (paper === 'checklist') body += `<rect x="9" y="9" width="14" height="14" fill="none" stroke="${line}"/>`;
+  if (paper === 'dotted') body = `<circle cx="30.5" cy="30.5" r="1.6" fill="${line}"/>`;
+  if (paper === 'cornell') body += r(160, 0, 2, side);
+  const rules = { legal: [96, 100], singleColumn: [96], columnMix: [200, 600], twoColumns: [400], leftColumn: [260], rightColumn: [540], threeColumns: [266, 533], accounting: [420, 520, 620, 720] }[paper];
+  if (rules) body += rules.map(x => r(x, 0, 1, side, paper === 'legal' ? 'rgba(220,50,50,0.45)' : line)).join('');
+  if (paper === 'music') body = count(5, i => r(0, 16 + i * 10, side, 1));
+  if (paper === 'guitarScore') body = count(5, i => flat(0, 16 + i * 9, side)) + count(6, i => flat(0, 80 + i * 13, side));
+  if (paper === 'guitarTab') body = count(6, i => flat(0, 16 + i * 13, side));
+  if (paper === 'monthly') body = count(8, x => up(16 + x * 110, 80, 960)) + [80, 110, ...[1, 2, 3, 4, 5, 6].map(i => 110 + i * 155)].map(y => flat(16, y, 771)).join('');
+  if (paper === 'weekly') body = count(8, y => flat(16, 80 + y * 145, 768)) + [16, 176, 783].map(x => up(x, 80, 1016)).join('');
+  if (paper === 'monthlyNotes') body = count(8, x => up(16 + x * 110, 80, 630)) + [80, 110, ...[1, 2, 3, 4, 5, 6].map(i => 110 + i * 100)].map(y => flat(16, y, 771)).join('') + count(12, i => flat(16, 760 + i * 30, 771));
+  if (paper === 'weeklyColumns') body = count(8, x => up(16 + x * 110, 80, 1016)) + [80, 120, 1096].map(y => flat(16, y, 771)).join('');
+  if (paper === 'isometric') body = [[0, 0], [32, 0], [16, 28], [0, 56], [32, 56]].map(([x, y]) => `<circle cx="${x}" cy="${y}" r="1.6" fill="${line}"/>`).join('');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${ht}">${body}</svg>`;
+  return { image: `url("data:image/svg+xml,${encodeURIComponent(svg)}")`, size: `${w * lineScale}px ${ht * lineScale}px` };
+}
+
+/**
+ * surface: { drawing, save(changes) -> drawing, elements(), pdfIndex, width, height, background }
+ */
+export function inkSurface(pageID, surface, mode) {
+  const canvas = h('canvas', { class: 'ink' });
+  const live = h('canvas', { class: 'ink live' });
+  const layer = h('div', { class: 'elements' });
+  const root = h('div', { class: 'surface' }, canvas, layer, live);
+  let drawing = surface.drawing, width = 0, height = 0;
+  const undoStack = [], redoStack = [];
+  const scale = () => surface.scale ?? 1;
+
+  function size() {
+    let w = surface.width, ht = surface.height;
+    if (!surface.fixed) {
+      // Una hoja con bordes conserva su ancho; solo crece si algo se salió.
+      if (!surface.sheet) w = Math.max(w, root.parentElement?.clientWidth ?? 0);
+      for (const s of [...drawing.strokes, ...above]) for (const p of (s.samples ??= samples(s))) { w = Math.max(w, p.x + (surface.sheet ? 8 : 200)); ht = Math.max(ht, p.y + (surface.sheet ? 24 : 700)); }
+      for (const e of surface.elements()) { w = Math.max(w, e.x + e.width + (surface.sheet ? 0 : 100)); ht = Math.max(ht, e.y + e.height + (surface.sheet ? 24 : 500)); }
+    }
+    width = w; height = ht;
+    const zoom = scale(), ratio = Math.min(devicePixelRatio * zoom, 16000 / Math.max(w, ht));
+    for (const c of [canvas, live]) {
+      c.width = Math.round(w * ratio); c.height = Math.round(ht * ratio);
+      c.style.width = w * zoom + 'px'; c.style.height = ht * zoom + 'px';
+      c.getContext('2d').setTransform(ratio, 0, 0, ratio, 0, 0);
+    }
+    root.style.width = w * zoom + 'px'; root.style.height = ht * zoom + 'px';
+    layer.style.transform = `scale(${zoom})`;
+  }
+  function redraw() {
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, width, height);
+    drawing.strokes.forEach((s, i) => { ctx.globalAlpha = 1; if (!selected.has(i)) drawStroke(ctx, s, shade()); else { ctx.save(); ctx.shadowColor = '#007aff'; ctx.shadowBlur = 8; drawStroke(ctx, s, shade()); ctx.restore(); } });
+    for (const s of above) { ctx.globalAlpha = 1; drawStroke(ctx, s, shade()); }
+  }
+  // Capas creadas en el iPad o el Mac: aquí se ven; se escribe en la página.
+  let above = [], layersKey = '';
+  async function loadLayers() {
+    if (surface.fixed) return;
+    const others = M.layersOf(store.lib, pageID).filter(e => !e.isHidden && e.fileID && e.id !== surface.layer).map(e => ['img', e.fileID]);
+    const base = surface.layer && store.lib.pages[pageID].inkID;
+    const list = base ? [['drawing', base], ...others] : others;
+    const ids = list.map(x => x[1]);
+    if (ids.join() === layersKey) return;
+    const strokes = [];
+    let missing = false;
+    for (const [kind, id] of list) {
+      const data = await jn.readBlob(kind, id);
+      if (data) strokes.push(...decodeDrawing(data).strokes); else missing = true;
+    }
+    above = strokes;
+    layersKey = missing ? '' : ids.join();
+    size(); redraw();
+  }
+  /** Cada paso guarda el dibujo anterior y los objetos que se pusieron o quitaron con él. */
+  const flip = ids => { for (const id of ids) update('elements', id, r => { r.stamp.isDeleted = !r.stamp.isDeleted; }, 'ink'); };
+  /** Pone los objetos en otro sitio y devuelve dónde estaban. */
+  const put = places => places.map(([id, next]) => {
+    const old = store.lib.elements[id], before = Object.fromEntries(Object.keys(next).map(k => [k, old[k]]));
+    // Lo que antes no estaba se quita, no se deja vacío.
+    update('elements', id, r => { for (const [k, v] of Object.entries(next)) if (v === undefined) delete r[k]; else r[k] = v; }, 'ink');
+    return [id, before];
+  });
+  async function commit(changes, elements = [], places = []) {
+    // Al quitar una caja, sus conectores se van en el mismo paso (y van delante, para volver con ella).
+    const leaving = elements.filter(id => !store.lib.elements[id].stamp.isDeleted);
+    const lines = Object.values(store.lib.elements).filter(l => !l.stamp.isDeleted && l.ends?.some(end => leaving.includes(end)) && !elements.includes(l.id)).map(l => l.id);
+    elements = [...lines, ...elements];
+    const step = { drawing: changes && drawing, elements, places: [] };
+    undoStack.push(step); redoStack.length = 0;
+    selected.clear(); picked.clear();
+    if (changes) drawing = await surface.save(drawing, changes);
+    flip(elements);
+    step.places = put(places);
+    size(); redraw();
+    if (elements.length || places.length) showElements();
+  }
+  async function step(from, to) {
+    const target = from.pop();
+    if (!target) return;
+    const back = { drawing: target.drawing && drawing, elements: target.elements };
+    to.push(back);
+    // Se guarda el dibujo anterior completo.
+    if (target.drawing) drawing = await surface.save(target.drawing, {});
+    flip(target.elements);
+    back.places = put(target.places ?? []);
+    selected.clear(); picked.clear(); root.querySelector('.selection-bar')?.remove();
+    size(); redraw();
+    if (target.elements.length || target.places?.length) showElements();
+  }
+
+  // Entrada: ratón, dedo o lápiz con presión.
+  const selected = new Set(), picked = new Set();
+  let wiped = null, lastAt = null, edge = null;
+  const items = () => surface.elements().filter(e => picked.has(e.id));
+  const holds = (e, p) => p.x >= e.x && p.x <= e.x + e.width && p.y >= e.y && p.y <= e.y + e.height;
+
+  // Regla: se arrastra para moverla y la rueda la gira; lo que se traza junto a un borde sale recto.
+  const ruler = { x: 360, y: 260, angle: 0 };
+  const rulerNode = h('div', { class: 'ruler' }, h('span', null, '0°'));
+  function showRuler() {
+    if (!tools.ruler || !mode.draw) return rulerNode.remove();
+    const z = scale();
+    Object.assign(rulerNode.style, { left: ruler.x * z + 'px', top: ruler.y * z + 'px', width: 520 * z + 'px', height: 60 * z + 'px', transform: `translate(-50%,-50%) rotate(${ruler.angle}deg)` });
+    rulerNode.firstChild.textContent = ((ruler.angle % 180) + 180) % 180 + '°';
+    root.append(rulerNode);
+  }
+  rulerNode.addEventListener('wheel', e => { e.preventDefault(); ruler.angle += e.deltaY > 0 ? 5 : -5; showRuler(); });
+  rulerNode.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    rulerNode.setPointerCapture(e.pointerId);
+    const from = { x: e.clientX - ruler.x * scale(), y: e.clientY - ruler.y * scale() };
+    const move = m => { ruler.x = (m.clientX - from.x) / scale(); ruler.y = (m.clientY - from.y) / scale(); showRuler(); };
+    rulerNode.addEventListener('pointermove', move);
+    rulerNode.addEventListener('pointerup', () => rulerNode.removeEventListener('pointermove', move), { once: true });
+  });
+  /** El borde de la regla junto al que empieza un trazo, o null. */
+  function edgeAt(p) {
+    if (!tools.ruler) return null;
+    const a = ruler.angle * Math.PI / 180, u = [Math.cos(a), Math.sin(a)], n = [-u[1], u[0]];
+    const d = n[0] * (p.x - ruler.x) + n[1] * (p.y - ruler.y), along = u[0] * (p.x - ruler.x) + u[1] * (p.y - ruler.y);
+    return Math.abs(along) < 280 && Math.abs(Math.abs(d) - 30) < 22 ? { u, n, d: Math.sign(d) * 31 } : null;
+  }
+  const ruled = p => {
+    if (!edge) return p;
+    const t = edge.u[0] * (p.x - ruler.x) + edge.u[1] * (p.y - ruler.y);
+    return { ...p, x: ruler.x + t * edge.u[0] + edge.n[0] * edge.d, y: ruler.y + t * edge.u[1] + edge.n[1] * edge.d };
+  };
+  let points = null, start = 0, loop = null, moving = null, space = null;
+  const shade = () => surface.pdfIndex === undefined && darkPaper(surface.tint);
+  // Reposo antes de levantar: al menos 0,45 s sin moverse más de 6 px.
+  let rest = null;
+  const at = e => {
+    const r = live.getBoundingClientRect();
+    return { x: (e.clientX - r.left) / scale(), y: (e.clientY - r.top) / scale() };
+  };
+  const pointFor = e => {
+    const pen = e.pointerType === 'pen', force = pen ? Math.max(0.05, e.pressure) : 0.5;
+    const tiltX = (e.tiltX || 0) * Math.PI / 180, tiltY = (e.tiltY || 0) * Math.PI / 180;
+    const tilt = Math.min(1.4, Math.hypot(tiltX, tiltY));
+    return { ...at(e), t: (performance.now() - start) / 1000, force, azimuth: tilt ? Math.atan2(tiltY, tiltX) : 0, altitude: Math.PI / 2 - tilt, opacity: 1, width: tools.width };
+  };
+  const ink = () => ({ type: inkType(), color: rgb(tools.color), alpha: 1 });
+  /** Grosor según presión y punta, como Nib en el Mac. */
+  const nib = stroke => {
+    if (tools.tool === 'marker') return stroke;
+    // La fuerza se guarda como llegó; la sensibilidad cambia cuánto pesa en el grosor.
+    const felt = nibPressure(pen().pressure, store.settings.penSensitivity ?? 1);
+    const k = nibFactors(stroke.map(p => (p.force === 0.5 ? 0 : p.force)), felt, pen().sharpness);
+    return stroke.map((p, i) => ({ ...p, width: p.width * k[i] }));
+  };
+  const hit = (p, radius) => drawing.strokes.map((s, i) => ((s.samples ??= samples(s)).some(q => Math.hypot(q.x - p.x, q.y - p.y) < radius + q.width / 2) ? i : -1)).filter(i => i >= 0);
+  let erasing = null;
+
+  const erasable = point => hit(point, ERASERS[tools.eraserSize]).filter(i => !tools.markerOnly || drawing.strokes[i].ink.type === 'marker');
+  /** El borrador también quita figuras y cinta que cruce. */
+  function wipe(from, to) {
+    if (tools.markerOnly) return;
+    const reach = ERASERS[tools.eraserSize];
+    for (const e of surface.elements()) {
+      if (e.isLocked || wiped.has(e.id) || !(e.shape || e.kind === 'tape')) continue;
+      // El giro se deshace sobre el borrador, que es lo mismo que girar la figura.
+      const a = -(e.angle ?? 0) * Math.PI / 180, cx = e.x + e.width / 2, cy = e.y + e.height / 2;
+      const turn = p => [cx + (p.x - cx) * Math.cos(a) - (p.y - cy) * Math.sin(a), cy + (p.x - cx) * Math.sin(a) + (p.y - cy) * Math.cos(a)];
+      const p = turn(from), q = turn(to);
+      const inTape = e.kind === 'tape' && q[0] >= e.x && q[0] <= e.x + e.width && q[1] >= e.y && q[1] <= e.y + e.height;
+      if (!inTape && !touches(outlineOf(e.shape ?? 'rectangle', e.x, e.y, e.width, e.height, corners), p, q, reach)) continue;
+      wiped.add(e.id);
+      layer.querySelector(`[data-id="${e.id}"]`)?.classList.add('erasing');
+    }
+  }
+
+  live.addEventListener('pointerdown', e => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    // Un segundo dedo es un gesto (pasar página), no otro trazo: se descarta lo empezado.
+    if (e.pointerType === 'touch' && !e.isPrimary) {
+      points = loop = moving = space = null;
+      live.getContext('2d').clearRect(0, 0, width, height);
+      return;
+    }
+    live.setPointerCapture(e.pointerId);
+    start = performance.now();
+    const eraser = tools.tool === 'eraser' || e.buttons === 32;
+    if (eraser) { erasing = new Set(erasable(at(e))); wiped = new Set(); lastAt = at(e); wipe(lastAt, lastAt); preview(); }
+    else if (tools.tool === 'space') space = { y: at(e).y, by: 0 };
+    else if (tools.tool === 'type') { e.preventDefault(); typeAt(at(e)); }
+    else if ((selected.size && hit(at(e), 14).some(i => selected.has(i))) || items().some(x => holds(x, at(e)))) moving = { from: at(e), by: { x: 0, y: 0 } };
+    else {
+      if (selected.size || picked.size) { selected.clear(); picked.clear(); root.querySelector('.selection-bar')?.remove(); redraw(); mark(); }
+      if (tools.tool === 'lasso') loop = [at(e)];
+      else { edge = edgeAt(at(e)); points = [ruled(pointFor(e))]; rest = { x: e.clientX, y: e.clientY, since: performance.now() }; }
+    }
+  });
+  live.addEventListener('pointermove', e => {
+    if (erasing) { const p = at(e); for (const i of erasable(p)) erasing.add(i); wipe(lastAt, p); lastAt = p; preview(); return; }
+    const ctx = live.getContext('2d');
+    if (space) {
+      space.by = at(e).y - space.y;
+      ctx.clearRect(0, 0, width, height);
+      ctx.fillStyle = '#007aff33'; ctx.fillRect(0, Math.min(space.y, space.y + space.by), width, Math.abs(space.by));
+      ctx.fillStyle = '#007aff'; ctx.fillRect(0, space.y, width, 1.5);
+      return;
+    }
+    if (moving) {
+      const p = at(e);
+      moving.by = { x: p.x - moving.from.x, y: p.y - moving.from.y };
+      ctx.clearRect(0, 0, width, height);
+      ctx.save(); ctx.translate(moving.by.x, moving.by.y);
+      for (const i of selected) drawStroke(ctx, drawing.strokes[i], shade());
+      ctx.strokeStyle = '#007aff'; ctx.setLineDash([5, 4]);
+      for (const x of items()) ctx.strokeRect(x.x, x.y, x.width, x.height);
+      ctx.restore();
+      return;
+    }
+    if (loop) {
+      // En modo rectángulo el lazo son las cuatro esquinas entre el primer punto y el puntero.
+      const p = at(e), o = loop[0];
+      if (tools.lassoMode === 'rect') loop = [o, { x: p.x, y: o.y }, p, { x: o.x, y: p.y }, o];
+      else loop.push(p);
+      ctx.clearRect(0, 0, width, height);
+      ctx.strokeStyle = '#007aff'; ctx.setLineDash([6, 5]); ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(loop[0].x, loop[0].y); for (const p of loop) ctx.lineTo(p.x, p.y); ctx.stroke(); ctx.setLineDash([]);
+      return;
+    }
+    if (!points) return;
+    if (Math.hypot(e.clientX - rest.x, e.clientY - rest.y) > 6) rest = { x: e.clientX, y: e.clientY, since: performance.now() };
+    const coalesced = e.getCoalescedEvents?.();
+    for (const c of coalesced?.length ? coalesced : [e]) {
+      const p = ruled(pointFor(c)), last = points.at(-1);
+      if (Math.hypot(p.x - last.x, p.y - last.y) >= 1.2) points.push(p);
+    }
+    ctx.clearRect(0, 0, width, height);
+    drawStroke(ctx, { ink: ink(), points, transform: [1, 0, 0, 1, 0, 0], samples: points }, shade());
+  });
+  const end = async () => {
+    live.getContext('2d').clearRect(0, 0, width, height);
+    if (space) { const { y, by } = space; space = null; if (Math.abs(by) > 4) await insertSpace(y, by); }
+    else if (erasing) {
+      const removed = erasing, gone = [...wiped]; erasing = wiped = null;
+      if (removed.size || gone.length) await commit(removed.size ? { removed } : null, gone);
+    }
+    else if (moving) {
+      const { by } = moving; moving = null;
+      if (Math.hypot(by.x, by.y) <= 2) return;
+      const places = items().filter(e => !e.isLocked && !e.ends).map(e => [e.id, { x: Math.max(0, e.x + by.x), y: Math.max(0, e.y + by.y) }]);
+      await commit(selected.size ? { move: new Map([...selected].map(i => [i, [by.x, by.y]])) } : null, [], places);
+    } else if (loop) {
+      const poly = loop; loop = null;
+      const filter = tools.filter;
+      drawing.strokes.forEach((s, i) => { if (filter[s.ink.type === 'marker' ? 'marker' : 'ink'] && (s.samples ??= samples(s)).filter(p => inside(poly, p)).length > s.samples.length * 0.6) selected.add(i); });
+      if (filter.objects) for (const e of surface.elements()) if (!e.isLocked && !e.ends && inside(poly, { x: e.x + e.width / 2, y: e.y + e.height / 2 })) picked.add(e.id);
+      redraw(); mark(); selectionBar();
+    } else if (points) {
+      let done = points; points = null;
+      if (done.length === 1) done = [done[0], { ...done[0], x: done[0].x + 0.5 }];
+      if (!edge && await gesture(done, performance.now() - rest.since >= 450)) return;
+      if (tools.tool === 'marker' && tools.straight && !edge) {
+        const a = done[0], b = straight(a, done.at(-1)), n = Math.max(2, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 8));
+        done = Array.from({ length: n + 1 }, (_, i) => ({ ...a, x: a.x + (b.x - a.x) * i / n, y: a.y + (b.y - a.y) * i / n }));
+      } else if (store.settings.steadyStrokes) done = smooth(done);
+      done = nib(done);
+      drawStroke(canvas.getContext('2d'), { ink: ink(), points: done, transform: [1, 0, 0, 1, 0, 0] }, shade());
+      // La curva de PencilKit no pasa por las puntas: se repiten para que el trazo llegue hasta ellas.
+      await commit({ added: [{ ink: ink(), points: [done[0], done[0], ...done, done.at(-1), done.at(-1)] }] });
+    }
+  };
+  /** Gestos que PencilKit no tiene, en el mismo orden que la app de Mac. */
+  async function gesture(done, held) {
+    if (surface.fixed && surface.pdfIndex !== undefined) return false;
+    const settings = store.settings, path = S.resample(done), marker = tools.tool === 'marker';
+    const all = s => (s.samples ??= samples(s));
+    // Rodear algo y esperar lo selecciona.
+    if ((settings.circleSelects ?? true) && held && (S.isClosedLoop(path) || S.guess(path)?.kind === 'ellipse')) {
+      // También vale un círculo que quedó un poco abierto, si se lee como tal.
+      const found = drawing.strokes.map((s, i) => (all(s).filter(p => S.inside(path, p)).length * 5 >= all(s).length * 3 ? i : -1)).filter(i => i >= 0);
+      if (found.length) { for (const i of found) selected.add(i); redraw(); selectionBar(); return true; }
+    }
+    if (marker) return false;
+    // Garabatear encima borra, también las formas y la cinta que queden debajo.
+    if (settings.scribbleErases && S.isScribble(path)) {
+      const xs = path.map(p => p.x), ys = path.map(p => p.y), reach = tools.width;
+      const area = { x0: Math.min(...xs) - reach, y0: Math.min(...ys) - reach, x1: Math.max(...xs) + reach, y1: Math.max(...ys) + reach };
+      const within = (x, y) => x >= area.x0 && x <= area.x1 && y >= area.y0 && y <= area.y1;
+      const removed = new Set(drawing.strokes.map((s, i) => (all(s).some(p => within(p.x, p.y)) ? i : -1)).filter(i => i >= 0));
+      const crossed = surface.elements().filter(e => (e.shape || e.kind === 'tape') && !e.isLocked && within(e.x + e.width / 2, e.y + e.height / 2)).map(e => e.id);
+      if (removed.size || crossed.length) { await commit(removed.size ? { removed } : null, crossed); return true; }
+    }
+    // Dibujar y esperar deja la forma perfecta.
+    if ((settings.holdShapes ?? true) && held && !vaultOf(store.lib, store.lib.pages[pageID])) {
+      const shape = S.guess(path);
+      if (shape) {
+        const xs = path.map(p => p.x), ys = path.map(p => p.y);
+        const made = S.shapeElement(shape, { x: Math.min(...xs), y: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) });
+        const element = M.newElement(device(), pageID, 'text', made.x, made.y, made.width, made.height);
+        element.shape = made.shape;
+        const color = S.shapeColor(rgb(tools.color));
+        if (color) element.color = color;
+        store.lib.elements[element.id] = element;
+        changed('ink');
+        undoStack.push({ elements: [element.id] }); redoStack.length = 0;
+        showElements();
+        return true;
+      }
+    }
+    return false;
+  }
+  /** Mueve todo lo que empieza por debajo de `y`: trazos, capas y objetos. */
+  async function insertSpace(y, dy) {
+    const below = d => new Map(d.strokes.flatMap((s, i) => { const p = (s.samples ??= samples(s)).map(q => q.y); return (Math.min(...p) + Math.max(...p)) / 2 >= y ? [[i, [0, dy]]] : []; }));
+    const layers = surface.fixed ? [] : M.layersOf(store.lib, pageID).filter(e => e.fileID);
+    const files = await Promise.all(layers.map(e => jn.readBlob('img', e.fileID)));
+    if (files.some(f => !f)) return toast(t('Handwriting is still downloading'));
+    for (const [i, layer] of layers.entries()) {
+      const d = decodeDrawing(files[i]), move = below(d);
+      if (!move.size) continue;
+      const fileID = await jn.putBlob('img', encodeDrawing(d, { move }));
+      update('elements', layer.id, r => { r.fileID = fileID; });
+    }
+    for (const e of surface.elements()) if (e.y >= y && !e.isLocked) update('elements', e.id, r => { r.y = Math.max(0, r.y + dy); });
+    const move = below(drawing);
+    if (move.size) await commit({ move });
+    else refresh();
+  }
+  /** Caja de texto donde se toque; si queda vacía, no se guarda. */
+  function typeAt(point) {
+    const zoom = scale();
+    const field = h('textarea', { class: 'typing', style: `left:${point.x * zoom}px;top:${(point.y - 12) * zoom}px;font-size:${17 * zoom}px` });
+    root.append(field);
+    setTimeout(() => field.focus());
+    field.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Escape') field.blur(); });
+    field.addEventListener('input', () => { field.style.height = 'auto'; field.style.height = field.scrollHeight + 'px'; });
+    field.addEventListener('blur', () => {
+      const text = field.value.trimEnd(), rect = { w: field.offsetWidth / zoom, h: field.offsetHeight / zoom };
+      field.remove();
+      if (!text) return;
+      const element = M.newElement(device(), pageID, 'text', point.x, Math.max(0, point.y - 12), rect.w, rect.h);
+      element.text = text;
+      if (surface.pdfIndex !== undefined) element.pdfIndex = surface.pdfIndex;
+      store.lib.elements[element.id] = element;
+      changed();
+      undoStack.push({ elements: [element.id] }); redoStack.length = 0;
+      showElements();
+    });
+  }
+  live.addEventListener('pointerup', end);
+  live.addEventListener('pointercancel', end);
+  const preview = () => { const s = new Set(selected); for (const i of erasing) selected.add(i); redraw(); selected.clear(); for (const i of s) selected.add(i); };
+  const moved = (s, dx, dy) => ({ ink: s.ink, points: s.points.map(p => { const [x, y] = apply(s.transform, p.x, p.y); return { ...p, x: x + dx, y: y + dy }; }) });
+  const mark = () => { for (const n of layer.children) n.classList.toggle('picked', picked.has(n.dataset.id)); };
+  function align(how) {
+    const list = items(), min = k => Math.min(...list.map(e => e[k])), end = (k, s) => Math.max(...list.map(e => e[k] + e[s]));
+    const places = [];
+    if (how.startsWith('spread')) {
+      const [k, s] = how === 'spreadX' ? ['x', 'width'] : ['y', 'height'];
+      const sorted = [...list].sort((p, q) => p[k] - q[k]);
+      const gap = (end(k, s) - min(k) - sorted.reduce((n, e) => n + e[s], 0)) / (sorted.length - 1);
+      let at = min(k);
+      for (const e of sorted) { places.push([e.id, { [k]: at }]); at += e[s] + gap; }
+    } else {
+      const [k, s] = ['left', 'center', 'right'].includes(how) ? ['x', 'width'] : ['y', 'height'];
+      const low = min(k), high = end(k, s);
+      for (const e of list) places.push([e.id, { [k]: how === 'left' || how === 'top' ? low : how === 'right' || how === 'bottom' ? high - e[s] : (low + high - e[s]) / 2 }]);
+    }
+    root.querySelector('.selection-bar')?.remove();
+    commit(null, [], places);
+  }
+  function selectionBar() {
+    root.querySelector('.selection-bar')?.remove();
+    if (!selected.size && !picked.size) return;
+    const first = selected.size ? drawing.strokes[[...selected][0]].samples[0] : items()[0];
+    const close = () => root.querySelector('.selection-bar')?.remove();
+    const duplicate = () => {
+      close();
+      const copies = items().map(e => ({ ...structuredClone(e), id: M.uuid(), stamp: M.newStamp(device()), createdAt: M.now(), x: e.x + 24, y: e.y + 24 }));
+      for (const copy of copies) { copy.stamp.isDeleted = true; store.lib.elements[copy.id] = copy; }
+      commit(selected.size ? { added: [...selected].map(i => moved(drawing.strokes[i], 24, 24)) } : null, copies.map(c => c.id));
+    };
+    const bar = h('div', { class: 'selection-bar', style: `left:${first.x * scale()}px;top:${Math.max(0, first.y * scale() - 44)}px` },
+      h('button', { onclick: duplicate }, t('Duplicate')),
+      selected.size ? h('button', { onclick: () => { close(); commit({ removed: new Set(selected), added: [...selected].map(i => ({ ...moved(drawing.strokes[i], 0, 0), ink: ink() })) }); } }, es('Color actual', 'Current color')) : '',
+      picked.size > 1 ? h('button', { onclick: e => menu(e, [
+        ['left', es('Izquierda', 'Left')], ['center', es('Centro', 'Center')], ['right', es('Derecha', 'Right')], ['top', es('Arriba', 'Top')], ['middle', es('Medio', 'Middle')], ['bottom', es('Abajo', 'Bottom')],
+        ...(picked.size > 2 ? [['spreadX', es('Distribuir a lo ancho', 'Distribute Horizontally')], ['spreadY', es('Distribuir a lo alto', 'Distribute Vertically')]] : []),
+      ].map(([v, label]) => ({ label, action: () => align(v) }))) }, es('Alinear', 'Align')) : '',
+      h('button', { class: 'danger', onclick: () => { close(); commit(selected.size ? { removed: new Set(selected) } : null, [...picked]); } }, t('Delete')));
+    root.append(bar);
+  }
+
+  let joining = null;
+  function join(from, to) {
+    const made = connectorShape(from, to);
+    const line = M.newElement(device(), pageID, 'text', made.x, made.y, made.width, made.height);
+    Object.assign(line, { shape: made.shape, ends: [from.id, to.id], color: from.color, pdfIndex: from.pdfIndex });
+    // Detrás de las cajas que une.
+    line.createdAt = Math.min(from.createdAt, to.createdAt) - 0.001;
+    line.stamp.isDeleted = true;
+    store.lib.elements[line.id] = line;
+    return line.id;
+  }
+  const connect = {
+    start: e => { joining = e; toast(es('Toca el objeto con el que unirlo', 'Tap the object to join it to')); },
+    finish: e => { if (!joining || e.id === joining.id || e.ends) return false; const from = joining; joining = null; commit(null, [join(from, e)]); return true; },
+    add: (e, side) => {
+      const copy = { ...structuredClone(e), id: M.uuid(), stamp: M.newStamp(device()), createdAt: M.now(), text: '', isLocked: false };
+      Object.assign(copy, neighbor(e, side));
+      copy.stamp.isDeleted = true;
+      store.lib.elements[copy.id] = copy;
+      commit(null, [join(e, copy), copy.id]);
+    },
+    moved: (id, before, next) => commit(null, [], [[id, next]]),
+  };
+  const others = id => surface.elements().filter(e => e.id !== id && !e.ends);
+  /** Un cambio hecho en la ficha de un objeto, para poder deshacerlo. */
+  const record = step => { undoStack.push({ elements: [], ...step }); redoStack.length = 0; };
+  // Objetos
+  async function showElements() {
+    const nodes = [];
+    for (const element of surface.elements()) nodes.push(await elementNode(pageID, element, mode, () => scale(), { ...connect, others, layer }, record));
+    layer.replaceChildren(...nodes);
+    mark();
+    // Botón para abrir el archivo: queda por encima de la capa de escritura.
+    root.querySelectorAll('.open-document').forEach(b => b.remove());
+    for (const e of surface.elements()) {
+      if (!e.url?.startsWith(FILE_LINK)) continue;
+      // Con la capa de escritura encima, el video se pone en marcha desde este botón.
+      const video = layer.querySelector(`[data-id="${e.id}"] video`);
+      if (video) root.append(h('button', { class: 'open-document', title: es('Reproducir o pausar', 'Play or pause'), style: `left:${e.x * scale() + 6}px;top:${e.y * scale() + 6}px`, onclick: () => (video.paused ? video.play() : video.pause()) }, '⏯'));
+      root.append(h('button', { class: 'open-document', title: e.text, style: `left:${(e.x + e.width) * scale() - 30}px;top:${e.y * scale() + 4}px`, onclick: () => openCard(e) }, '↗'));
+    }
+  }
+  function refresh(next) {
+    if (next) drawing = next;
+    root.classList.toggle('drawing', mode.draw && !mode.arrange);
+    root.classList.toggle('arranging', !!mode.arrange);
+    size(); redraw(); showElements(); showRuler();
+    loadLayers().catch(e => console.error(e));
+  }
+  // Mantener presionado (o botón derecho) abre las herramientas.
+  live.addEventListener('contextmenu', e => { points = loop = null; live.getContext('2d').clearRect(0, 0, width, height); quickMenu(e, () => step(undoStack, redoStack), () => step(redoStack, undoStack)); });
+  requestAnimationFrame(() => refresh());
+  return { root, refresh, undo: () => step(undoStack, redoStack), redo: () => step(redoStack, undoStack), get drawing() { return drawing; },
+    async exportPNG(background = '#fff') {
+      const out = document.createElement('canvas');
+      out.width = width * 2; out.height = height * 2;
+      const ctx = out.getContext('2d');
+      ctx.fillStyle = background; ctx.fillRect(0, 0, out.width, out.height); ctx.scale(2, 2);
+      for (const s of [...drawing.strokes, ...above]) drawStroke(ctx, s);
+      return out.toDataURL('image/png');
+    } };
+}
+
+function inside(poly, p) {
+  let result = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.y > p.y) !== (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) result = !result;
+  }
+  return result;
+}
+const smooth = points => points.map((p, i) => {
+  const reach = Math.min(3, i, points.length - 1 - i);
+  let x = 0, y = 0, total = 0;
+  for (let j = i - reach; j <= i + reach; j++) { const w = reach + 1 - Math.abs(j - i); x += points[j].x * w; y += points[j].y * w; total += w; }
+  return { ...p, x: x / total, y: y / total };
+});
+
+const openCard = async e => {
+  const id = e.url.slice(FILE_LINK.length);
+  try { await jn.openAttachment(id, e.text || 'archivo'); } catch { toast(t('This file is still downloading.')); }
+};
+
+async function elementNode(pageID, e, mode, scale, board, record) {
+  const node = h('div', { class: `element ${e.kind} ${e.shape ? 'shape' : ''} ${e.ends ? 'connector' : ''}`, style: `left:${e.x}px;top:${e.y}px;width:${e.width}px;height:${e.height}px;font-size:${e.fontSize}px` });
+  node.dataset.id = e.id;
+  if (e.angle) node.style.transform = `rotate(${e.angle}deg)`;
+  if (e.fontName) node.style.fontFamily = `"${e.fontName}", "${e.fontName.replace(/-.*/, '')}"`;
+  if (e.lineHeight) node.style.lineHeight = e.lineHeight + 'px';
+  if (e.shape) {
+    // Como la tinta: en modo oscuro lo negro se ve claro.
+    node.innerHTML = shapeSVG(e, css(rgb('#' + (e.color ?? '1C1C1E')), 1, e.pdfIndex === undefined && darkPaper(store.lib.pages[pageID].tint)));
+    // El rótulo de la figura, centrado.
+    if (e.text) node.append(h('span', { class: 'label' }, e.text));
+  } else if (e.kind === 'image' && e.url?.startsWith(FILE_LINK) && /\.(mp4|mov|m4v)$/i.test(e.text)) {
+    // El video se ve dentro de la página.
+    const url = await blobURL('img', e.url.slice(FILE_LINK.length), 'video/mp4');
+    node.append(url ? h('video', { src: url, controls: true, preload: 'metadata' }) : h('span', { class: 'missing' }, '…'));
+  } else if (e.kind === 'image') {
+    const url = e.fileID && await blobURL('img', e.fileID);
+    node.append(url ? h('img', { src: url, draggable: false }) : h('span', { class: 'missing' }, '…'));
+    if (e.url?.startsWith(FILE_LINK)) {
+      node.classList.add('document');
+      node.title = e.text;
+      node.addEventListener('click', () => { if (!mode.arrange) openCard(e); });
+    }
+  } else if (e.kind === 'sticky') {
+    node.style.backgroundColor = '#' + (e.color ?? 'FFE27A');
+    if (e.pattern) node.classList.add('pattern-' + (e.pattern === 'grid' ? 'grid' : 'lined'));
+    node.textContent = e.text;
+    if (e.author) node.append(h('small', { class: 'author' }, e.author));
+  }
+  else if (e.kind === 'tape') {
+    node.style.backgroundColor = '#' + (e.color ?? 'FFE27A');
+    node.classList.add('tape-' + (e.text || 'stripes'));
+    node.addEventListener('click', () => { if (!mode.arrange) node.classList.toggle('peel'); });
+  } else if (e.kind === 'comment') { node.textContent = '💬'; node.title = e.text; node.addEventListener('click', () => { if (!mode.arrange) toast(e.text || '—'); }); }
+  else if (e.kind === 'link') {
+    node.textContent = e.text || e.url || store.lib.pages[e.targetPageID]?.title || t('Link');
+    node.addEventListener('click', () => {
+      if (mode.arrange) return;
+      if (e.targetPageID) dispatchEvent(new CustomEvent('open-page', { detail: e.targetPageID }));
+      else if (e.url) jn.openExternal(/^[a-z]+:/i.test(e.url) ? e.url : 'https://' + e.url);
+    });
+  } else { node.textContent = e.text; if (e.color) node.style.color = '#' + e.color; }
+
+  const handle = h('i', { class: 'resize' });
+  node.append(handle);
+  node.addEventListener('pointerdown', event => {
+    if (!mode.arrange || e.isLocked || e.ends || event.button !== 0) return;
+    event.preventDefault();
+    node.setPointerCapture(event.pointerId);
+    if (board.finish(e)) return;
+    const resizing = event.target === handle, from = { x: event.clientX, y: event.clientY, ...e };
+    let next = null;
+    const move = m => {
+      const dx = (m.clientX - from.x) / scale(), dy = (m.clientY - from.y) / scale();
+      next = resizing ? { width: Math.max(24, from.width + dx), height: Math.max(16, from.height + dy) } : { x: Math.max(0, from.x_ + dx), y: Math.max(0, from.y_ + dy) };
+      board.layer.querySelectorAll('.guide').forEach(g => g.remove());
+      if (!resizing && !m.altKey) {
+        const place = snap({ ...next, width: e.width, height: e.height }, board.others(e.id), store.settings.snapGuides ?? true, store.settings.gridSnap ? 16 : null);
+        next = { x: place.x, y: place.y };
+        for (const x of place.vertical) board.layer.append(h('i', { class: 'guide', style: `left:${x}px;top:0;width:1px;height:6000px` }));
+        for (const y of place.horizontal) board.layer.append(h('i', { class: 'guide', style: `top:${y}px;left:0;height:1px;width:6000px` }));
+      }
+      if (resizing) Object.assign(node.style, { width: next.width + 'px', height: next.height + 'px' });
+      else Object.assign(node.style, { left: next.x + 'px', top: next.y + 'px' });
+    };
+    from.x_ = e.x; from.y_ = e.y; from.x = event.clientX; from.y = event.clientY;
+    node.addEventListener('pointermove', move);
+    node.addEventListener('pointerup', () => {
+      node.removeEventListener('pointermove', move);
+      board.layer.querySelectorAll('.guide').forEach(g => g.remove());
+      if (!next) return;
+      if (resizing) update('elements', e.id, r => Object.assign(r, next)); else board.moved(e.id, e, next);
+    }, { once: true });
+  });
+  node.addEventListener('dblclick', () => editElement(e.id, record));
+  node.addEventListener('contextmenu', event => menu(event, [
+    { label: t('Edit'), action: () => editElement(e.id, record) },
+    e.url?.startsWith(FILE_LINK) && { label: es('Abrir', 'Open'), action: () => openCard(e) },
+    ...(e.url?.startsWith(FILE_LINK) ? originalItems(e) : []),
+    e.kind === 'image' && !e.url?.startsWith(FILE_LINK) && { label: t('Turn and Crop'), action: () => editImage(e.id) },
+    e.kind === 'image' && !e.url?.startsWith(FILE_LINK) && { label: t('Save as Sticker'), action: async () => {
+      const data = e.fileID && await jn.readBlob('img', e.fileID);
+      if (!data) return toast(t('This file is still downloading.'));
+      const bitmap = await createImageBitmap(new Blob([data])), canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      canvas.getContext('2d').drawImage(bitmap, 0, 0);
+      await saveSticker(new Uint8Array(await (await canvas.convertToBlob({ type: 'image/png' })).arrayBuffer()));
+      toast(t('Save as Sticker') + ' ✓');
+    } },
+    !e.ends && { label: es('Añadir conectada', 'Add Connected'), items: [['right', es('A la derecha', 'Right')], ['bottom', es('Abajo', 'Below')], ['left', es('A la izquierda', 'Left')], ['top', es('Arriba', 'Above')]]
+      .map(([side, label]) => ({ label, action: () => board.add(e, side) })) },
+    !e.ends && { label: es('Conectar con…', 'Connect to…'), action: () => board.start(e) },
+    !e.ends && { label: t('Duplicate'), action: () => { const copy = { ...structuredClone(e), id: M.uuid(), stamp: M.newStamp(device()), createdAt: M.now(), x: e.x + 24, y: e.y + 24 }; store.lib.elements[copy.id] = copy; changed(); } },
+    { label: t('Delete'), danger: true, action: () => update('elements', e.id, r => { r.stamp.isDeleted = true; }) },
+  ].filter(Boolean)));
+  return node;
+}
+
+/** Vértices dentro de un cuadrado unidad, como ShapeForm.corners. */
+function corners(kind) {
+  const around = (sides, inner = 1) => {
+    const count = inner === 1 ? sides : sides * 2;
+    const raw = Array.from({ length: count }, (_, i) => {
+      const angle = -Math.PI / 2 + (i / count) * 2 * Math.PI, radius = i % 2 ? inner : 1;
+      return [Math.cos(angle) * radius, Math.sin(angle) * radius];
+    });
+    const xs = raw.map(p => p[0]), ys = raw.map(p => p[1]), left = Math.min(...xs), top = Math.min(...ys);
+    return raw.map(([x, y]) => [(x - left) / (Math.max(...xs) - left), (y - top) / (Math.max(...ys) - top)]);
+  };
+  return { triangle: [[0.5, 0], [1, 1], [0, 1]], diamond: [[0.5, 0], [1, 0.5], [0.5, 1], [0, 0.5]], pentagon: around(5), hexagon: around(6), star: around(5, 0.42) }[kind];
+}
+export function shapeSVG(e, color = '#' + (e.color ?? '1C1C1E')) {
+  const [kind, ...n] = e.shape.split(/[ ,:]+/), W = e.width, H = e.height;
+  const [x1, y1, x2, y2] = n.length >= 4 ? n.map(Number) : [0, 0, 1, 1];
+  const stroke = `fill="none" stroke="${color}" stroke-width="3"`, polygon = corners(kind);
+  const elbow = kind === 'elbow' && outlineOf(e.shape, 0, 0, W, H).map(p => p.join()).join(' ');
+  const body = kind === 'rectangle' ? `<rect width="${W}" height="${H}" ${stroke}/>`
+    : kind === 'rounded' ? `<rect width="${W}" height="${H}" rx="${Math.min(W, H) * 0.25}" ${stroke}/>`
+    : elbow ? `<polyline points="${elbow}" ${stroke} stroke-linejoin="round"/>`
+    : kind === 'ellipse' ? `<ellipse cx="${W / 2}" cy="${H / 2}" rx="${W / 2}" ry="${H / 2}" ${stroke}/>`
+      : polygon ? `<polygon points="${polygon.map(([x, y]) => x * W + ',' + y * H).join(' ')}" ${stroke} stroke-linejoin="round"/>`
+        : `<defs><marker id="a${e.id}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="${color}"/></marker></defs><line x1="${x1 * W}" y1="${y1 * H}" x2="${x2 * W}" y2="${y2 * H}" stroke="${color}" stroke-width="3" ${kind === 'arrow' ? `marker-end="url(#a${e.id})"` : ''}/>`;
+  return `<svg width="100%" height="100%" overflow="visible">${body}</svg>`;
+}
+
+/** «Dibujo a formas»: convierte en objetos las cajas, óvalos, líneas y flechas; la letra queda como tinta. */
+export function shapesFromDrawing(drawing) {
+  const points = drawing.strokes.map(s => S.resample(s.samples ??= samples(s)));
+  const found = new Map(), used = new Set();
+  drawing.strokes.forEach((s, i) => { const shape = s.ink.type !== 'marker' && S.guess(points[i]); if (shape) found.set(i, shape); });
+  for (const [i, shape] of [...found]) {
+    if (shape.kind !== 'line' || !found.has(i)) continue;
+    for (let j = 0; j < drawing.strokes.length; j++) {
+      if (j === i || used.has(j)) continue;
+      const arrow = S.arrowHead(points[j], shape.from, shape.to);
+      if (arrow) { found.set(i, arrow); found.delete(j); used.add(j); break; }
+    }
+  }
+  const elements = [...found].sort((a, b) => a[0] - b[0]).map(([i, shape]) => {
+    const xs = points[i].map(p => p.x), ys = points[i].map(p => p.y);
+    return { ...S.shapeElement(shape, { x: Math.min(...xs), y: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) }), color: S.shapeColor(drawing.strokes[i].ink.color) };
+  });
+  return { elements, removed: new Set([...found.keys(), ...used]) };
+}
+
+/** Fuentes del sistema e importadas; se guarda el nombre PostScript, como en el iPad. */
+function fontSelect(e, draft) {
+  const select = h('select', { onchange: async v => {
+    if (v.target.value !== '+') { draft.fontName = v.target.value || undefined; return; }
+    const added = await importFont();
+    draft.fontName = added?.postScript ?? e.fontName;
+    fill();
+  } });
+  const fill = () => {
+    const list = [['', t('System')], ['ArialMT', 'Arial'], ['Georgia', 'Georgia'], ['Calibri', 'Calibri'], ['SegoePrint', 'Segoe Print'], ...imported.map(f => [f.postScript, f.family])];
+    if (draft.fontName && !list.some(([v]) => v === draft.fontName)) list.push([draft.fontName, draft.fontName]);
+    select.replaceChildren(...list.map(([v, l]) => h('option', { value: v, selected: (draft.fontName ?? '') === v }, l)), h('option', { value: '+' }, t('Import Font') + '…'));
+  };
+  fill();
+  return select;
+}
+
+export function editElement(id, record) {
+  const e = store.lib.elements[id];
+  if (!e) return;
+  const draft = structuredClone(e);
+  const field = (label, control) => h('label', { class: 'row' }, label, control);
+  const content = h('div', { class: 'form' },
+    ['text', 'sticky'].includes(e.kind) && !e.shape && field(t('Font'), h('span', null, fontSelect(e, draft))),
+    e.shape && !e.ends && field(t('Shape'), h('select', { onchange: v => { const k = v.target.value, ends = e.shape.split(' ').slice(1).join(' '); draft.shape = k === 'line' || k === 'arrow' ? k + ' ' + (ends || '0.050 0.500 0.950 0.500') : k; } },
+      SHAPES.map(k => h('option', { value: k, selected: e.shape.split(' ')[0] === k }, t(k[0].toUpperCase() + k.slice(1)))))),
+    !['image', 'tape'].includes(e.kind) && !e.shape && h('textarea', { oninput: v => { draft.text = v.target.value; } }, e.text),
+    e.kind === 'link' && field(t('Web Address'), h('input', { value: e.url ?? '', oninput: v => { draft.url = v.target.value || undefined; } })),
+    e.kind === 'link' && field(t('Or Page'), h('select', { onchange: v => { draft.targetPageID = v.target.value || undefined; } },
+      h('option', { value: '' }, t('None')), M.livePages(store.lib).filter(p => p.id !== e.pageID).map(p => h('option', { value: p.id, selected: p.id === e.targetPageID }, p.title || t('Untitled'))))),
+    ['text', 'sticky', 'link'].includes(e.kind) && field(es('Tamaño', 'Size'), h('input', { type: 'number', min: 10, max: 96, value: e.fontSize, oninput: v => { draft.fontSize = Math.min(96, Math.max(10, +v.target.value || 17)); } })),
+    ['text', 'sticky', 'tape', 'comment'].includes(e.kind) && h('div', { class: 'swatches' }, ELEMENT_COLORS.map(c => h('button', { style: 'background:#' + c, onclick: v => { draft.color = c; v.target.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('on')); v.target.classList.add('on'); } }))),
+    e.kind === 'tape' && field(t('Pattern'), h('select', { onchange: v => { draft.text = v.target.value; } }, [['', 'Stripes'], ['dots', 'Dots'], ['checks', 'Checks'], ['solid', 'Solid']].map(([v, l]) => h('option', { value: v, selected: e.text === v }, t(l))))),
+    (e.shape || e.kind === 'sticky') && !e.ends && field(es('Giro (grados)', 'Rotation (degrees)'), h('input', { type: 'number', min: -360, max: 360, step: 15, value: e.angle ?? 0, oninput: v => { draft.angle = +v.target.value % 360 || undefined; } })),
+    e.kind === 'sticky' && field(t('Paper'), h('select', { onchange: v => { draft.pattern = v.target.value || undefined; } }, [['', 'Plain'], ['lined', 'Lined'], ['grid', 'Grid']].map(([v, l]) => h('option', { value: v, selected: (e.pattern ?? '') === v }, t(l))))),
+    e.kind === 'sticky' && field(t('Author'), h('input', { value: e.author ?? '', oninput: v => { draft.author = v.target.value || undefined; } })),
+    field(t('Lock Position'), h('input', { type: 'checkbox', checked: e.isLocked, onchange: v => { draft.isLocked = v.target.checked; } })));
+  sheet(t('Edit'), content, { buttons: close => [
+    h('button', { class: 'danger', onclick: () => { close(); update('elements', id, r => { r.stamp.isDeleted = true; }); record?.({ elements: [id] }); } }, t('Delete')),
+    h('button', { class: 'primary', onclick: () => {
+      close();
+      const now = store.lib.elements[id], keys = ['fontName', 'shape', 'text', 'url', 'targetPageID', 'fontSize', 'color', 'isLocked', 'angle', 'pattern', 'author'].filter(k => draft[k] !== now[k]);
+      if (!keys.length) return;
+      const before = Object.fromEntries(keys.map(k => [k, now[k]]));
+      update('elements', id, r => { for (const k of keys) if (draft[k] !== undefined) r[k] = draft[k]; else delete r[k]; });
+      record?.({ places: [[id, before]] });
+    } }, t('Save')),
+  ] });
+}
+
+function pictureBox(pageID, picture, place, width) {
+  const margin = 24, page = store.lib.pages[pageID];
+  // Sobre un PDF las coordenadas son las de su hoja: se deja el tamaño de siempre.
+  if (width || place.pdfIndex !== undefined) {
+    const shown = Math.min(width ?? 360, picture.width);
+    return { x: place.x, y: place.y, width: shown, height: (shown * picture.height) / picture.width };
+  }
+  const sheet = !page.pdf && !page.isBoard && sheetPoints(page.sheet), view = place.view;
+  const room = sheet || view || { width: 800, height: 1100 };
+  const scale = Math.min((room.width - margin * 2) / picture.width, (room.height - margin * 2) / picture.height);
+  const w = picture.width * scale, ht = picture.height * scale;
+  // Centrada en lo que se ve.
+  const middle = view ? view.y + view.height / 2 - ht / 2 : place.y;
+  if (!sheet) return { x: Math.max(0, view ? view.x + (view.width - w) / 2 : margin), y: Math.max(0, middle), width: w, height: ht };
+  return { x: (room.width - w) / 2, y: Math.min(Math.max(margin, middle), room.height - ht - margin), width: w, height: ht };
+}
+
+/** Sin `width`, una foto entra al ancho de la hoja (o de lo que se ve) sin pasar su alto; los stickers y plantillas dan el suyo. */
+export async function addPicture(pageID, file, place, width) {
+  const bitmap = await createImageBitmap(new Blob([file.data]));
+  const max = 1600, k = Math.min(1, max / Math.max(bitmap.width, bitmap.height));
+  const c = new OffscreenCanvas(Math.round(bitmap.width * k), Math.round(bitmap.height * k));
+  c.getContext('2d').drawImage(bitmap, 0, 0, c.width, c.height);
+  const png = /\.png$/i.test(file.name);
+  const data = new Uint8Array(await (await c.convertToBlob({ type: png ? 'image/png' : 'image/jpeg', quality: 0.85 })).arrayBuffer());
+  const box = pictureBox(pageID, c, place, width);
+  const element = M.newElement(device(), pageID, 'image', box.x, box.y, box.width, box.height);
+  element.fileID = await jn.putBlob('img', data);
+  if (place.pdfIndex !== undefined) element.pdfIndex = place.pdfIndex;
+  store.lib.elements[element.id] = element;
+  if (width !== 660) recentImage(element.fileID);
+  changed();
+}
+
+/** Menú «Añadir a la página». place() da dónde ponerlo; added() activa mover objetos. */
+export function addMenu(pageID, place, added, typed = added) {
+  const add = (kind, width, height, more = {}) => {
+    const p = place();
+    const element = { ...M.newElement(device(), pageID, kind, p.x, p.y, width, height), ...more };
+    if (p.pdfIndex !== undefined) element.pdfIndex = p.pdfIndex;
+    store.lib.elements[element.id] = element;
+    changed();
+    added();
+    if (['text', 'sticky', 'link', 'comment'].includes(kind) && !more.text && !more.shape) editElement(element.id);
+  };
+  return [
+    { label: t('Text Box'), action: () => add('text', 220, 80) },
+    { label: t('Sticky Note'), action: () => add('sticky', 180, 140) },
+    { label: t('Tape'), action: () => add('tape', 200, 32) },
+    { label: t('Photo'), action: async () => { const [f] = await jn.openFiles({ title: t('Photo'), extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] }); if (f) { await addPicture(pageID, f, place()); added(); } } },
+    { label: t('Sticker Library'), action: () => stickerCatalog(async file => { await addPicture(pageID, file, place(), file.picture ? undefined : 360); added(); }) },
+    { label: t('Stickers'), items: ['⭐️', '✅', '❗️', '❓', '💡', '📌', '🔥', '❤️', '👍', '🎯', '📅', '🏆'].map(s => ({ label: s, action: () => add('text', 72, 72, { text: s, fontSize: 56 }) })) },
+    !vaultOf(store.lib, store.lib.pages[pageID]) && { label: t('Shapes'), items: SHAPES.map(kind => ({ label: t(kind[0].toUpperCase() + kind.slice(1)), action: () => {
+      const line = kind === 'line' || kind === 'arrow';
+      add('text', line ? 200 : 160, line ? 60 : 140, { shape: line ? kind + ' 0.050 0.500 0.950 0.500' : kind, text: '' });
+    } })) },
+    !refusesDocuments(pageID) && { label: t('Document (Word, Excel, PowerPoint, PDF)'), items: (() => {
+      const pick = async asPages => {
+        const extensions = asPages ? ['pdf'] : ['docx', 'xlsx', 'pptx', 'pdf', 'rtf', 'txt', 'md', 'csv', 'mp4', 'mov', 'm4v'];
+        const [file] = await jn.openFiles({ title: t('Document (Word, Excel, PowerPoint, PDF)'), extensions });
+        if (!file) return;
+        const p = place();
+        if (await insertDocument(pageID, file, { asPages, pdfIndex: p.pdfIndex, place: p })) added();
+      };
+      const bring = async use => {
+        const [file] = await jn.openFiles({ title: t('Document (Word, Excel, PowerPoint, PDF)'), extensions: ['docx', 'xlsx', 'pptx', 'pdf', 'rtf'] });
+        if (!file) return;
+        await (await import('./editing.js')).addToPage([file], pageID, use);
+        typed();
+      };
+      return [{ label: t('As a Preview That Opens'), action: () => pick(false) },
+        store.lib.pages[pageID]?.pdf ? null : { label: t('All Its Sheets, to Write On') + ' (PDF)', action: () => pick(true) },
+        store.lib.pages[pageID]?.pdf ? null : { label: t('As Editable Text'), action: () => bring('text') },
+        store.info.platform === 'web' ? null : { label: t('Attach and Edit the Original'), action: () => bring('edit') }].filter(Boolean);
+    })() },
+    { label: t('Templates'), items: TEMPLATES.map(([id]) => ({ label: (PRO_TEMPLATES.has(id) && !unlocked() ? '🔒 ' : '') + templateName(id), action: async () => {
+      if (PRO_TEMPLATES.has(id) && !requirePro()) return;
+      await addPicture(pageID, await templateFile(id), place(), 660);
+      added();
+    } })) },
+    { label: t('Link'), action: () => add('link', 220, 30) },
+    { label: t('Comment'), action: () => add('comment', 34, 30) },
+    { label: t('Table of Contents'), action: () => {
+      const page = store.lib.pages[pageID];
+      const text = M.outline(store.lib, page.sectionID).filter(x => x.page.id !== pageID).map(x => '• ' + (x.page.title || t('Untitled'))).join('\n');
+      add('text', 300, 40 + text.split('\n').length * 22, { text: text || '—' });
+    } },
+  ];
+}

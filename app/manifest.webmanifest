@@ -1,0 +1,15 @@
+{
+  "name": "J Notes",
+  "short_name": "J Notes",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "icons": [
+    {
+      "src": "src/ui/icon.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
