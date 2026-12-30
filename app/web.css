@@ -87,3 +87,6 @@ body.buy { font: 16px system-ui; color-scheme: light dark; max-width: 32rem; mar
 .ico.sort { --ico: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M7%204v16m-4-4%204%204%204-4M17%2020V4m-4%204%204-4%204%204%27%2F%3E%3C%2Fsvg%3E"); }
 #main .toolbar:has(> input.search) > .grow { flex: 100 1 0; }
 #main .toolbar > input.search { flex: 1 1 110px; min-width: 0; max-width: 240px; }
+
+/* Borrar la cuenta */
+dialog.account button.danger { color: light-dark(#c5221f, #ff6961); }

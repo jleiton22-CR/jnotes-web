@@ -192,7 +192,32 @@ function profile() {
   dialog(session.user.email || say('Tu cuenta', 'Your account'),
     el('p', { textContent: pro() ? 'J Notes Pro ✓' : say('Versión gratis', 'Free version') }),
     !pro() && el('button', { className: 'primary', textContent: say('Obtener Pro', 'Get Pro'), onclick: offer }),
-    iconButton('signOut', say('Cerrar sesión', 'Sign out'), { className: 'with-icon', onclick: () => { signOut(); document.querySelector('dialog.account')?.remove(); } }));
+    iconButton('signOut', say('Cerrar sesión', 'Sign out'), { className: 'with-icon', onclick: () => { signOut(); document.querySelector('dialog.account')?.remove(); } }),
+    el('button', { className: 'danger plain', textContent: say('Borrar la cuenta…', 'Delete account…'), onclick: erase }));
+}
+
+/** Borrar la cuenta: se confirma aparte, porque no se puede deshacer. Las notas no se tocan. */
+function erase() {
+  const who = session.user.email || say('tu cuenta', 'your account');
+  const button = el('button', { className: 'danger', textContent: say('Borrar la cuenta', 'Delete account'), onclick: async () => {
+    button.disabled = true;
+    const access = await token();
+    try {
+      if (!access) throw new Error('sin sesión');
+      await api('/functions/v1/delete-account', { token: access, body: {} });
+      save(null);
+      document.querySelector('dialog.account')?.remove();
+      alert(say('Tu cuenta se borró. Tus notas siguen en este equipo.', 'Your account was deleted. Your notes are still on this computer.'));
+    } catch (e) {
+      console.warn(e);
+      button.disabled = false;
+      alert(say('No se pudo borrar la cuenta. Inténtalo de nuevo más tarde.', 'The account could not be deleted. Try again later.'));
+    }
+  } });
+  dialog(say('¿Borrar la cuenta?', 'Delete your account?'),
+    el('p', { textContent: say(`Se borrará ${who} y no se puede deshacer. El J Notes Pro comprado en la web se pierde. Tus notas siguen en este equipo o en tu carpeta.`,
+      `${who} will be deleted and this cannot be undone. J Notes Pro bought on the web is lost. Your notes stay on this computer or in your folder.`) }),
+    button);
 }
 
 function fill(bar) {
