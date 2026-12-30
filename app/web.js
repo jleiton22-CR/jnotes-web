@@ -138,9 +138,8 @@ function onlyOne() {
 
 window.jn = {
   async init() {
-    await window.jnAccount.ready;
-    await window.jnAccount.gate();
     await onlyOne();
+    await window.jnAccount.ready;
     setTimeout(() => window.jnAccount.fromLink(), 500);
     navigator.storage?.persist?.();
     let settings = JSON.parse((await get('settings.json')) ?? '{}');
