@@ -44,6 +44,9 @@ export const helpTopics = () => [
   ['➰', es('Seleccionar lo escrito', 'Selecting Handwriting'), [
     es('Elige el lazo y rodea trazos u objetos.', 'Choose the lasso and circle strokes or objects.'),
     es('Con lo elegido puedes cortar, copiar, pegar y duplicar; las esquinas cambian el tamaño y el tirador lo gira. Para pegar en otra página, mantén pulsado donde lo quieras o usa Insertar.', 'With a selection you can cut, copy, paste and duplicate; the corners resize it and the round grip turns it. To paste on another page, press and hold where you want it, or use Insert.'),
+    es('En «Más»: crear un sticker, copiar o guardar como imagen, traer al frente, enviar atrás e igualar tu letra. Con el teclado: Ctrl+C, X, V, D y Supr.', 'Under “More”: create a sticker, copy or save as a picture, bring to front, send to back and even out your writing. On the keyboard: Ctrl+C, X, V, D and Delete.'),
+    es('Al ordenar objetos, cada conector tiene puntos para mover sus extremos y uno en medio para doblarlo, curvarlo o borrarlo.', 'While arranging objects, each connector has points to move its ends and one in the middle to bend, curve or delete it.'),
+    es('En cuadros de texto y notas, «- » hace una viñeta y ==texto== se resalta. Una dirección web escrita sola se vuelve enlace.', 'In text boxes and notes, “- ” makes a bullet and ==text== is highlighted. A web address typed on its own becomes a link.'),
     es('Aparecen «Duplicar», color, alinear y «Eliminar»; arrastra la selección para moverla.', 'You get “Duplicate”, color, align and “Delete”; drag the selection to move it.'),
     es('En el engranaje eliges lazo libre o rectángulo, y qué selecciona.', 'The gear switches between free and rectangle lasso, and what it selects.'),
   ], picture('seleccionar')],
@@ -84,6 +87,7 @@ export const helpTopics = () => [
   ['🎙', es('Grabar audio', 'Record Audio'), [
     es('Pulsa «Grabar» sobre la nota y vuelve a pulsar para detener.', 'Click “Record” above the note and click again to stop.'),
     es('Cada grabación se puede reproducir, limpiar de ruido (✨), renombrar o quitar.', 'Each recording can be played, cleaned of noise (✨), renamed or removed.'),
+    es('Mientras suena, elige «Mientras suena» para destacar lo escrito, verlo escribirse o mostrar todo.', 'While it plays, “While Playing” highlights what was written, writes it as it was written or shows everything.'),
     es('Aquí no se transcribe: solo se ven las transcripciones que llegan del iPhone o iPad.', 'There is no transcription here: you only see transcripts that arrive from iPhone or iPad.'),
   ], picture('teclear')],
   ['🔎', es('Buscar, temas y carpetas inteligentes', 'Search, Tags and Smart Folders'), [

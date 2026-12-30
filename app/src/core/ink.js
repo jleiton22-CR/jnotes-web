@@ -129,6 +129,26 @@ export function samples(stroke, step = 4) {
   return out;
 }
 
+/** Lo que queda de un trazo al pasar el borrador por `path`: cada parte que no tocó es un trazo nuevo. */
+export function cut(stroke, path, reach) {
+  const near = (q, a, b) => {
+    const dx = b.x - a.x, dy = b.y - a.y, u = Math.max(0, Math.min(1, ((q.x - a.x) * dx + (q.y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(q.x - a.x - u * dx, q.y - a.y - u * dy) < reach + q.width / 2;
+  };
+  // Los trazos de dos puntos no traen intermedios: se rellenan para poder partirlos.
+  const all = samples(stroke, 2).flatMap((b, i, list) => {
+    if (!i) return [b];
+    const a = list[i - 1], n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 2));
+    return Array.from({ length: n }, (_, k) => ({ ...b, x: a.x + (b.x - a.x) * (k + 1) / n, y: a.y + (b.y - a.y) * (k + 1) / n }));
+  });
+  const runs = [[]];
+  for (const q of all) {
+    if (path.some((a, i) => near(q, a, path[i + 1] ?? a))) runs.push([]);
+    else runs.at(-1).push({ x: q.x, y: q.y, t: 0, width: q.width, force: 0.5, azimuth: 0, altitude: Math.PI / 2, opacity: q.opacity ?? 1 });
+  }
+  return runs.filter(run => run.length > 1).map(points => ({ ink: stroke.ink, points }));
+}
+
 const randomID = () => globalThis.crypto.getRandomValues(new Uint8Array(16));
 const sub = build => { const w = new Writer(); build(w); return w.done(); };
 const sameInk = (a, b) => a.type === b.type && [...a.color, a.alpha].every((v, i) => Math.abs(v - [...b.color, b.alpha][i]) < 0.002);

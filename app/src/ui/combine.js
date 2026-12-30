@@ -35,7 +35,7 @@ export async function combinePages(source, target) {
 
 export async function combineNotebooks(source, target) {
   const ok = await confirmBox(es('¿Combinar estos cuadernos?', 'Combine these notebooks?'),
-    es(`Todas las secciones y páginas de «${source.title}» pasan a «${target.title}».`, `All sections and pages of “${source.title}” move to “${target.title}”.`), es('Combinar', 'Combine'));
+    es('Todas las secciones y páginas de «%@» pasan a «%@».', 'All sections and pages of “%@” move to “%@”.', source.title, target.title), es('Combinar', 'Combine'));
   if (!ok || !combineNotebook(store.lib, source.id, target.id, device())) return false;
   changed();
   return true;

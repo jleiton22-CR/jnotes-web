@@ -9,6 +9,8 @@ const record = id => store.lib.notebooks[id] ?? store.lib.sections[id];
 
 export async function encrypt(id) {
   if (!requirePro()) return;
+  // Lo leído de la escritura no puede quedar en claro.
+  localStorage.removeItem('inkTexts');
   if (holdsFiles(id)) return toast(es('No se puede cifrar: tiene PDF, imágenes, audio, objetos, PDF anotados o portada, que no se cifran.', 'It holds files that are not encrypted.'));
   const values = await ask(t('Encrypt with Password'), [{ type: 'password', label: t('Password') }, { type: 'password', label: es('Repetir contraseña', 'Repeat password') }],
     { message: es('Mínimo 8 caracteres. Sin la contraseña o la clave de recuperación no hay forma de abrirlas.', 'At least 8 characters.') });

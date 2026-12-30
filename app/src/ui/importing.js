@@ -5,7 +5,7 @@ import { store, device, changed } from './store.js';
 import { t, es, toast } from './ui.js';
 import { addPicture } from './canvas.js';
 import { zipEntries } from './office.js';
-import { isDocument } from './documents.js';
+import { isDocument, documentPDF, FILE_LIMIT } from './documents.js';
 import { askUse, addAsPage, editFirst } from './editing.js';
 import { PDFDocument } from '../../vendor/pdf-lib/dist/pdf-lib.esm.js';
 
@@ -89,11 +89,15 @@ export async function importFiles(files, section) {
         page = add(section, name);
         page.pdf = { fileID: await jn.putBlob('pdf', made.data), pageCount: made.count };
         toast(t('From Goodnotes files only the documents and pictures are imported, not the handwriting. To keep it, export as PDF in Goodnotes.'));
-      } else if (ext === 'pdf') {
+      } else if (ext === 'pdf' || isDocument(file.name)) {
+        // Word, Excel, PowerPoint y RTF «como páginas» también quedan como un documento para escribir encima.
+        if (ext !== 'pdf' && file.data.length > FILE_LIMIT) { toast(t('%@ is larger than 50 MB and was not attached.', file.name)); continue; }
+        const data = await documentPDF(file);
+        if (!data) { toast(t('No text was found in those files.')); continue; }
         const { openPDF } = await import('./pdfview.js');
-        const count = (await openPDF(file.data.slice())).numPages;
+        const count = (await openPDF(data.slice())).numPages;
         page = add(section, name);
-        page.pdf = { fileID: await jn.putBlob('pdf', file.data), pageCount: count };
+        page.pdf = { fileID: await jn.putBlob('pdf', data), pageCount: count };
       } else if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext)) {
         await createImageBitmap(new Blob([file.data])); // falla antes de crear una página vacía
         page = add(section, name);

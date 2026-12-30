@@ -1,19 +1,24 @@
 // Lienzo de tinta y objetos sobre una página (o sobre una página de PDF), en puntos como en iPad y Mac.
 import { TEMPLATES, templateFile, templateName } from './designs.js';
 import * as M from '../core/model.js';
-import { samples, apply, decodeDrawing, encodeDrawing } from '../core/ink.js';
+import { samples, apply, cut, decodeDrawing, encodeDrawing } from '../core/ink.js';
 import { editImage } from './extras.js';
 import * as S from '../core/shapes.js';
 import * as G from '../core/selection.js';
-import { outlineOf, touches, snap, straight, nibFactors, nibPressure, neighbor, connectorShape, sheetPoints } from '../core/connect.js';
-import { tools, toolPalette, pen, inkType, quickMenu, ERASERS } from './pens.js';
+import { webAddress, linkified, objectText, toggleBullets, toggleHighlight } from '../core/webtext.js';
+import { tidy, smoothed, straightened } from '../core/tidy.js';
+import { outlineOf, touches, snap, straight, nibFactors, nibPressure, neighbor, connectorShape, connectorPath, middleOf, anchorOn, sheetPoints } from '../core/connect.js';
+import { tools, toolPalette, pen, inkType, quickMenu, ERASERS, keepTools } from './pens.js';
+import { takePhoto } from './camera.js';
+import { inkText, canRecognize, misspelledInk, inkMath } from './handwriting.js';
+import { equationCanvas } from './equation.js';
 export { tools, toolPalette };
 import { vaultOf } from '../core/vault.js';
 import { stickerCatalog, saveSticker, recentImage } from './stickers.js';
 import { imported, importFont } from './fonts.js';
 import { insertDocument, refusesDocuments, FILE_LINK } from './documents.js';
 import { originalItems } from './editing.js';
-import { store, device, changed, update } from './store.js';
+import { store, device, changed, update, drawingFor } from './store.js';
 import { h, t, es, menu, ask, sheet, blobURL, toast } from './ui.js';
 import { PRO_TEMPLATES, requirePro, unlocked } from './pro.js';
 
@@ -69,7 +74,7 @@ export function paperPattern(paper, lineScale = 1) {
   const wide = ['cornell', 'legal', 'singleColumn', 'columnMix', 'twoColumns', 'leftColumn', 'rightColumn', 'threeColumns', 'accounting'];
   const [w, ht] = wide.includes(paper) ? [2048, side] : ({ music: [side, 96], isometric: [side, 56], narrow: [side, 24], squared: [64, 64],
     monthly: [800, 1120], weekly: [800, 1120], monthlyNotes: [800, 1120], weeklyColumns: [800, 1120], guitarScore: [side, 168], guitarTab: [side, 100] }[paper] ?? [side, side]);
-  const line = 'rgba(128,128,140,0.28)';
+  const line = `rgba(128,128,140,${[0.16, 0.28, 0.55][store.settings.lineStrength ?? 1]})`;
   const r = (x, y, a, b, fill = line) => `<rect x="${x}" y="${y}" width="${a}" height="${b}" fill="${fill}"/>`;
   const up = (x, y, b) => r(x, y, 1, b), flat = (x, y, a) => r(x, y, a, 1);
   const count = (n, of) => Array.from({ length: n }, (_, i) => of(i)).join('');
@@ -101,6 +106,7 @@ export function inkSurface(pageID, surface, mode) {
   const live = h('canvas', { class: 'ink live' });
   const layer = h('div', { class: 'elements' });
   const root = h('div', { class: 'surface' }, canvas, layer, live);
+  canvas.setAttribute('role', 'img'); canvas.setAttribute('aria-label', es('Escritura a mano de la página', 'Handwriting on the page'));
   let drawing = surface.drawing, width = 0, height = 0;
   const undoStack = [], redoStack = [];
   const scale = () => surface.scale ?? 1;
@@ -123,11 +129,29 @@ export function inkSurface(pageID, surface, mode) {
     root.style.width = w * zoom + 'px'; root.style.height = ht * zoom + 'px';
     layer.style.transform = `scale(${zoom})`;
   }
+  let playing = null, playedKey = '';
+  /** ¿Se escribió después del momento que suena? */
+  const later = s => { const at = s.created - playing.startedAt; return at >= 0 && at <= playing.duration && at > playing.time; };
+  /** El trazo como se ve mientras suena la grabación: entero, apenas marcado o todavía sin escribir. */
+  const heard = s => {
+    if (!playing || playing.mode === 'everything' || !later(s)) return s;
+    if (playing.mode === 'asWritten') return null;
+    s.samples ??= samples(s);
+    return { ...s, ink: { ...s.ink, alpha: s.ink.alpha * 0.15 } };
+  };
   function redraw() {
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, width, height);
-    drawing.strokes.forEach((s, i) => { ctx.globalAlpha = 1; if (lifted && selected.has(i)) return; if (!selected.has(i)) drawStroke(ctx, s, shade()); else { ctx.save(); ctx.shadowColor = '#007aff'; ctx.shadowBlur = 8; drawStroke(ctx, s, shade()); ctx.restore(); } });
-    for (const s of above) { ctx.globalAlpha = 1; drawStroke(ctx, s, shade()); }
+    drawing.strokes.forEach((stroke, i) => { ctx.globalAlpha = 1; if (lifted && selected.has(i)) return; const s = heard(stroke); if (!s) return; if (!selected.has(i)) drawStroke(ctx, s, shade()); else { ctx.save(); ctx.shadowColor = '#007aff'; ctx.shadowBlur = 8; drawStroke(ctx, s, shade()); ctx.restore(); } });
+    for (const stroke of above) { ctx.globalAlpha = 1; const s = heard(stroke); if (s) drawStroke(ctx, s, shade()); }
+  }
+  /** `state`: {startedAt, duration, time, mode} mientras hay una grabación abierta, o null. */
+  function replay(state) {
+    playing = state;
+    const key = state ? state.mode + ' ' + [...drawing.strokes, ...above].filter(later).length : '';
+    if (key === playedKey) return;
+    playedKey = key;
+    redraw();
   }
   // Capas creadas en el iPad o el Mac: aquí se ven; se escribe en la página.
   let above = [], layersKey = '';
@@ -226,6 +250,7 @@ export function inkSurface(pageID, surface, mode) {
     return { ...p, x: ruler.x + t * edge.u[0] + edge.n[0] * edge.d, y: ruler.y + t * edge.u[1] + edge.n[1] * edge.d };
   };
   let points = null, start = 0, loop = null, space = null;
+  let trail = null;
   let lifted = false, dragging = null, madeWith = null;
   const shade = () => surface.pdfIndex === undefined && darkPaper(surface.tint);
   // Reposo antes de levantar: al menos 0,45 s sin moverse más de 6 px.
@@ -250,7 +275,7 @@ export function inkSurface(pageID, surface, mode) {
     return stroke.map((p, i) => ({ ...p, width: p.width * k[i] }));
   };
   const hit = (p, radius) => drawing.strokes.map((s, i) => ((s.samples ??= samples(s)).some(q => Math.hypot(q.x - p.x, q.y - p.y) < radius + q.width / 2) ? i : -1)).filter(i => i >= 0);
-  let erasing = null;
+  let erasing = null, erasePath = [];
 
   const erasable = point => hit(point, ERASERS[tools.eraserSize]).filter(i => !tools.markerOnly || drawing.strokes[i].ink.type === 'marker');
   /** El borrador también quita figuras y cinta que cruce. */
@@ -280,8 +305,10 @@ export function inkSurface(pageID, surface, mode) {
     }
     live.setPointerCapture(e.pointerId);
     start = performance.now();
+    // El láser señala sin dejar nada escrito.
+    if (tools.tool === 'laser') { trail = [at(e)]; return; }
     const eraser = tools.tool === 'eraser' || e.buttons === 32;
-    if (eraser) { erasing = new Set(erasable(at(e))); wiped = new Set(); lastAt = at(e); wipe(lastAt, lastAt); preview(); }
+    if (eraser) { erasing = new Set(erasable(at(e))); wiped = new Set(); lastAt = at(e); erasePath = [lastAt]; wipe(lastAt, lastAt); preview(); }
     else if (tools.tool === 'space') space = { y: at(e).y, by: 0 };
     else if (tools.tool === 'type') { e.preventDefault(); typeAt(at(e)); }
     else {
@@ -291,7 +318,20 @@ export function inkSurface(pageID, surface, mode) {
     }
   });
   live.addEventListener('pointermove', e => {
-    if (erasing) { const p = at(e); for (const i of erasable(p)) erasing.add(i); wipe(lastAt, p); lastAt = p; preview(); return; }
+    if (trail) {
+      trail.push(at(e));
+      if (trail.length > 24) trail.shift();
+      const ctx = live.getContext('2d');
+      ctx.clearRect(0, 0, width, height);
+      ctx.strokeStyle = '#ff2d55'; ctx.lineCap = 'round'; ctx.shadowColor = '#ff2d55'; ctx.shadowBlur = 8;
+      for (let i = 1; i < trail.length; i++) {
+        ctx.globalAlpha = i / trail.length; ctx.lineWidth = 2 + 4 * i / trail.length;
+        ctx.beginPath(); ctx.moveTo(trail[i - 1].x, trail[i - 1].y); ctx.lineTo(trail[i].x, trail[i].y); ctx.stroke();
+      }
+      ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+      return;
+    }
+    if (erasing) { const p = at(e); for (const i of erasable(p)) erasing.add(i); wipe(lastAt, p); lastAt = p; erasePath.push(p); preview(); return; }
     const ctx = live.getContext('2d');
     if (space) {
       space.by = at(e).y - space.y;
@@ -322,10 +362,13 @@ export function inkSurface(pageID, surface, mode) {
   });
   const end = async () => {
     live.getContext('2d').clearRect(0, 0, width, height);
+    if (trail) { trail = null; return; }
     if (space) { const { y, by } = space; space = null; if (Math.abs(by) > 4) await insertSpace(y, by); }
     else if (erasing) {
       const removed = erasing, gone = [...wiped]; erasing = wiped = null;
-      if (removed.size || gone.length) await commit(removed.size ? { removed } : null, gone);
+      const added = tools.pixelEraser ? [...removed].flatMap(i => cut(drawing.strokes[i], erasePath, ERASERS[tools.eraserSize])) : [];
+      if (removed.size || gone.length) await commit(removed.size ? { removed, added } : null, gone);
+      if (tools.eraserReturns && tools.tool === 'eraser' && tools.before && tools.before !== 'eraser') { tools.tool = tools.before; keepTools(); }
     }
     else if (loop) {
       const poly = loop; loop = null;
@@ -340,11 +383,12 @@ export function inkSurface(pageID, surface, mode) {
       if (tools.tool === 'marker' && tools.straight && !edge) {
         const a = done[0], b = straight(a, done.at(-1)), n = Math.max(2, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 8));
         done = Array.from({ length: n + 1 }, (_, i) => ({ ...a, x: a.x + (b.x - a.x) * i / n, y: a.y + (b.y - a.y) * i / n }));
-      } else if (store.settings.steadyStrokes) done = smooth(done);
+      } else if (store.settings.steadyStrokes) done = store.settings.steadyStrokes === 'high' ? smooth(smooth(smooth(done))) : smooth(done);
       done = nib(done);
       drawStroke(canvas.getContext('2d'), { ink: ink(), points: done, transform: [1, 0, 0, 1, 0, 0] }, shade());
       // La curva de PencilKit no pasa por las puntas: se repiten para que el trazo llegue hasta ellas.
       await commit({ added: [{ ink: ink(), points: [done[0], done[0], ...done, done.at(-1), done.at(-1)] }] });
+      laterMath();
     }
   };
   /** Gestos que PencilKit no tiene, en el mismo orden que la app de Mac. */
@@ -419,7 +463,7 @@ export function inkSurface(pageID, surface, mode) {
       const element = M.newElement(device(), pageID, 'text', point.x, Math.max(0, point.y - 12), rect.w, rect.h);
       element.text = text;
       if (surface.pdfIndex !== undefined) element.pdfIndex = surface.pdfIndex;
-      store.lib.elements[element.id] = element;
+      store.lib.elements[element.id] = linkified(element);
       changed();
       undoStack.push({ elements: [element.id] }); redoStack.length = 0;
       showElements();
@@ -457,7 +501,20 @@ export function inkSurface(pageID, surface, mode) {
     }));
   };
   const chosenBox = () => G.union([...[...selected].map(i => strokeBox(drawing.strokes[i])), ...items().map(G.covered)].filter(Boolean));
-  const dropFrame = () => root.querySelectorAll('.selection-bar, .selection-frame').forEach(n => n.remove());
+  const dropFrame = () => { removeEventListener('keydown', keys, true); root.querySelectorAll('.selection-bar, .selection-frame').forEach(n => n.remove()); };
+  /** El teclado actúa sobre lo elegido con el lazo. */
+  function keys(e) {
+    if (!root.isConnected) return removeEventListener('keydown', keys, true);
+    if (e.target.closest?.('input, textarea, select, [contenteditable]') || document.querySelector('dialog[open], .menu')) return;
+    const command = e.ctrlKey || e.metaKey, key = e.key.toLowerCase(), loose = selected.size || items().some(x => !x.ends);
+    if (!command && (key === 'delete' || key === 'backspace')) remove();
+    else if (command && key === 'c' && full && loose) { copy(); selectionBar(madeWith); }
+    else if (command && key === 'x' && full && loose) { copy(); remove(); }
+    else if (command && key === 'v' && full && store.clipping) paste();
+    else if (command && key === 'd' && loose) duplicate();
+    else return;
+    e.preventDefault(); e.stopPropagation();
+  }
   function closeSelection() { dragging = null; lifted = false; selected.clear(); picked.clear(); dropFrame(); live.getContext('2d').clearRect(0, 0, width, height); }
 
   /** Mueve, escala o gira todo lo elegido en un solo paso que se puede deshacer; la selección sigue. */
@@ -484,6 +541,8 @@ export function inkSurface(pageID, surface, mode) {
     const chosen = G.withConnectors(items(), surface.elements());
     // Un conector solo no se puede pegar: no se pisa lo que ya había copiado.
     if (!selected.size && !chosen.length) return;
+    // Lo último copiado es esto: que una imagen vieja del portapapeles no gane al pegar.
+    navigator.clipboard.writeText('').catch(() => {});
     store.clipping = { strokes: [...selected].sort((a, b) => a - b).map(i => ({ raw: drawing.strokes[i].entry.raw, ink: drawing.strokes[i].ink, samples: drawing.strokes[i].samples ??= samples(drawing.strokes[i]) })), elements: structuredClone(chosen) };
   }
   const remove = () => commit(selected.size ? { removed: new Set(selected) } : null, [...picked]);
@@ -515,6 +574,148 @@ export function inkSurface(pageID, surface, mode) {
   function duplicate() {
     const clip = { strokes: [...selected].sort((a, b) => a - b).map(i => ({ raw: drawing.strokes[i].entry.raw, ink: drawing.strokes[i].ink })), elements: structuredClone(G.withConnectors(items(), surface.elements())) };
     return place(clip, { x: 24, y: 24 });
+  }
+
+  /** Delante o detrás de todo lo demás. */
+  const stack = (chosen, front) => commit(null, [], G.stacked(chosen, surface.elements(), front));
+  /** «Igualar mi letra»: nivela los renglones y empareja inclinación y altura, sin cambiar las letras. */
+  function evenOut() {
+    const order = [...selected].sort((a, b) => a - b);
+    const changes = tidy(order.map(i => { const s = drawing.strokes[i]; return s.points.map(p => apply(s.transform, p.x, p.y)); }));
+    const ids = [...picked], tool = madeWith;
+    commit({ change: new Map(order.map((i, k) => [i, changes[k]])) }).then(() => select(order, ids, tool));
+  }
+  /** Cambia los trazos elegidos y los deja elegidos. */
+  function redrawn(changes) {
+    const order = [...selected].sort((a, b) => a - b), ids = [...picked], tool = madeWith, before = drawing.strokes.length;
+    const replaced = !!changes.added;
+    commit(changes).then(() => select(replaced ? order.map((_, i) => before - order.length + i) : order, ids, tool));
+  }
+  const smooth = () => redrawn({ removed: new Set(selected), added: [...selected].sort((a, b) => a - b).map(i => { const s = moved(drawing.strokes[i], 0, 0); return { ...s, points: smoothed(s.points) }; }) });
+  function straighten() {
+    const order = [...selected].sort((a, b) => a - b), by = straightened(order.map(i => strokeBox(drawing.strokes[i])));
+    redrawn({ change: new Map(order.map((i, k) => [i, G.moveBy(0, by[k])])) });
+  }
+  /** Toda la escritura, elegida con el lazo. */
+  /** «Limpiar página»: la escritura, el resaltado o los objetos; lo bloqueado se queda. */
+  async function clearKinds(kinds) {
+    const removed = new Set(drawing.strokes.map((s, i) => (kinds.includes(s.ink.type === 'marker' ? 'marker' : 'ink') ? i : -1)).filter(i => i >= 0));
+    const gone = kinds.includes('objects') ? surface.elements().filter(e => !e.isLocked).map(e => e.id) : [];
+    closeSelection();
+    if (removed.size || gone.length) await commit(removed.size ? { removed } : null, gone);
+  }
+  function selectAll() {
+    if (!drawing.strokes.length) return toast(es('No hay escritura en esta página.', 'There is no handwriting on this page.'));
+    tools.tool = 'lasso';
+    select(drawing.strokes.map((_, i) => i), [], 'lasso');
+  }
+  /** Lo elegido como imagen PNG, sobre blanco o sin fondo. */
+  async function picture(background) {
+    const strokes = [...selected].sort((a, b) => a - b).map(i => drawing.strokes[i]);
+    const objects = G.withConnectors(items(), surface.elements()).sort((a, b) => a.createdAt - b.createdAt);
+    const area = G.union([...strokes.map(x => strokeBox(x)), ...objects.map(G.covered)]);
+    if (!area) return null;
+    const out = document.createElement('canvas'), w = area.width + 16, ht = area.height + 16;
+    out.width = Math.ceil(w * 2); out.height = Math.ceil(ht * 2);
+    const ctx = out.getContext('2d');
+    ctx.scale(2, 2);
+    // La tinta se dibuja como se ve en papel blanco, también en modo oscuro.
+    if (background) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, ht); }
+    ctx.translate(8 - area.x, 8 - area.y);
+    for (const e of objects) if (e.kind === 'image') await drawElement(ctx, e);
+    for (const x of strokes) { ctx.save(); drawStroke(ctx, x); ctx.restore(); }
+    for (const e of objects) if (e.kind !== 'image') await drawElement(ctx, e);
+    return new Promise(done => out.toBlob(done, 'image/png'));
+  }
+  /** La escritura elegida se vuelve un cuadro de texto en su sitio (o solo se copia). */
+  async function toText(copyOnly) {
+    const indexes = [...selected], strokes = indexes.map(i => drawing.strokes[i]);
+    const text = await inkText(strokes);
+    if (!text) return;
+    if (copyOnly) { await navigator.clipboard.writeText(text); return toast(t('Copy') + ' ✓'); }
+    const area = G.union(strokes.map(x => strokeBox(x))), lines = text.split('\n').length;
+    const element = { ...M.newElement(device(), pageID, 'text', area.x, area.y, Math.max(160, area.width + 24), Math.max(area.height, lines * 24 + 12)), text };
+    if (surface.pdfIndex !== undefined) element.pdfIndex = surface.pdfIndex;
+    // Entra borrado y el propio paso lo muestra: así «Deshacer» devuelve la escritura y quita el texto.
+    element.stamp.isDeleted = true;
+    store.lib.elements[element.id] = element;
+    await commit({ removed: new Set(indexes) }, [element.id]);
+  }
+  /** Subraya las palabras escritas a mano que parecen mal; tocar el subrayado las corrige. */
+  async function checkSpelling() {
+    root.querySelectorAll('.misspelled').forEach(n => n.remove());
+    const found = await misspelledInk(drawing.strokes);
+    if (!found) return toast(es('Windows no tiene reconocimiento de escritura para tu idioma.', 'Windows has no handwriting recognition for your language.'));
+    if (!found.length) return toast(es('No se encontraron faltas.', 'No spelling mistakes found.'));
+    const zoom = scale(), checked = drawing;
+    for (const word of found) {
+      const mark = h('button', { class: 'misspelled', title: word.text, style: `left:${word.x * zoom}px;top:${(word.y + word.height) * zoom}px;width:${word.width * zoom}px`,
+        onclick: e => menu(e, [...word.suggestions.slice(0, 5).map(s => ({ label: s, action: () => correct(word, s, mark, checked) })),
+          { label: es('Ignorar', 'Ignore'), action: () => mark.remove() }]) });
+      root.append(mark);
+    }
+  }
+  /** La palabra escrita se cambia por la buena, como texto en su sitio. «Deshacer» devuelve la escritura. */
+  async function correct(word, text, mark, checked) {
+    if (!requirePro()) return;
+    // Los índices solo valen para el dibujo que se leyó.
+    if (drawing !== checked) { root.querySelectorAll('.misspelled').forEach(n => n.remove()); return checkSpelling(); }
+    const inside = drawing.strokes.flatMap((s, i) => {
+      const box = strokeBox(s), x = box.x + box.width / 2, y = box.y + box.height / 2;
+      return x >= word.x && x <= word.x + word.width && y >= word.y && y <= word.y + word.height ? [i] : [];
+    });
+    if (!inside.length) return;
+    const element = { ...M.newElement(device(), pageID, 'text', word.x, word.y, Math.max(word.width + 24, text.length * 11 + 16), Math.max(word.height, 30)), text };
+    if (surface.pdfIndex !== undefined) element.pdfIndex = surface.pdfIndex;
+    element.stamp.isDeleted = true;
+    store.lib.elements[element.id] = element;
+    mark.remove();
+    await commit({ removed: new Set(inside) }, [element.id]);
+    await checkSpelling();
+  }
+  /** La respuesta junto a cada cuenta escrita; tocarla la deja en la página como texto. */
+  let mathTurn = 0;
+  async function showMath(quiet) {
+    const turn = ++mathTurn, read = drawing;
+    const found = await inkMath(read.strokes);
+    if (turn !== mathTurn || read !== drawing || !root.isConnected) return;
+    root.querySelectorAll('.ink-answer').forEach(n => n.remove());
+    if (!found) return quiet || toast(es('Windows no tiene reconocimiento de escritura para tu idioma.', 'Windows has no handwriting recognition for your language.'));
+    if (!found.length) return quiet || toast(es('No se encontraron cuentas acabadas en «=» ni ecuaciones.', 'No sums ending in “=” or equations were found.'));
+    const zoom = scale();
+    for (const row of found) {
+      const x = row.x + row.width + 12, shown = row.text.trim().endsWith('=') ? row.answer : '→ ' + row.answer;
+      // Si la respuesta ya está puesta en ese sitio, no se vuelve a ofrecer.
+      if (surface.elements().some(e => e.text === shown && Math.abs(e.x - x) < 30 && Math.abs(e.y - row.y) < 30)) continue;
+      const button = h('button', { class: 'ink-answer', title: row.text, style: `left:${x * zoom}px;top:${row.y * zoom}px;font-size:${Math.max(16, Math.min(36, row.height * 0.7)) * zoom}px`,
+        onclick: async () => {
+          const element = { ...M.newElement(device(), pageID, 'text', x, row.y, Math.max(60, shown.length * 12 + 16), Math.max(30, row.height)), text: shown };
+          if (surface.pdfIndex !== undefined) element.pdfIndex = surface.pdfIndex;
+          element.stamp.isDeleted = true;
+          store.lib.elements[element.id] = element;
+          button.remove();
+          await commit(null, [element.id]);
+        } }, shown);
+      root.append(button);
+    }
+  }
+  let mathTimer = 0;
+  /** Tras una pausa al escribir, con «Mostrar resultados de cuentas» encendido. */
+  const laterMath = () => {
+    root.querySelectorAll('.ink-answer').forEach(n => n.remove());
+    clearTimeout(mathTimer); mathTurn++;
+    if (store.settings.mathResults && canRecognize() && !vaultOf(store.lib, store.lib.pages[pageID])) mathTimer = setTimeout(() => showMath(true), 1200);
+  };
+  async function more(action) {
+    const blob = await picture(action !== 'sticker');
+    if (!blob) return;
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (action === 'sticker') { await saveSticker(bytes); toast(t('Create Sticker') + ' ✓'); closeSelection(); redraw(); mark(); }
+    else if (action === 'copy') {
+      const done = await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]).then(() => true, () => false);
+      toast(done ? t('Copy as Picture') + ' ✓' : es('No se pudo copiar.', 'Could not copy.'));
+    }
+    else await jn.saveFile('J Notes.png', bytes);
   }
 
   /** El contorno de lo elegido mientras se arrastra, ya transformado. */
@@ -582,6 +783,7 @@ export function inkSurface(pageID, surface, mode) {
     dropFrame();
     const box = selected.size || picked.size ? chosenBox() : null;
     if (!box) return;
+    addEventListener('keydown', keys, true);
     madeWith = tool;
     // Un conector sigue a sus cajas: solo se puede borrar.
     const loose = selected.size || items().some(e => !e.ends);
@@ -593,7 +795,7 @@ export function inkSurface(pageID, surface, mode) {
     const above = box.y * z - margin >= 44;
     if (full && loose) frame.append(...['nw', 'ne', 'se', 'sw'].map((name, i) => handle(i, name, t('Resize'))), handle('turn', 'turn' + (above ? '' : ' far'), t('Rotate')));
     const button = (label, action, more) => h('button', { ...more, onclick: action }, label);
-    const bar = h('div', { class: 'selection-bar' },
+    const bar = h('div', { class: 'selection-bar', role: 'toolbar' },
       full && loose ? [button(t('Cut'), () => { copy(); remove(); }), button(t('Copy'), () => { copy(); toast(t('Copy') + ' ✓'); selectionBar(madeWith); }), store.clipping ? button(t('Paste'), () => paste()) : ''] : '',
       loose ? button(t('Duplicate'), duplicate) : '',
       selected.size ? button(es('Color actual', 'Current color'), () => commit({ removed: new Set(selected), added: [...selected].map(i => ({ ...moved(drawing.strokes[i], 0, 0), ink: ink() })) })) : '',
@@ -601,18 +803,38 @@ export function inkSurface(pageID, surface, mode) {
         ['left', es('Izquierda', 'Left')], ['center', es('Centro', 'Center')], ['right', es('Derecha', 'Right')], ['top', es('Arriba', 'Top')], ['middle', es('Medio', 'Middle')], ['bottom', es('Abajo', 'Bottom')],
         ...(items().filter(e => !e.ends).length > 2 ? [['spreadX', es('Distribuir a lo ancho', 'Distribute Horizontally')], ['spreadY', es('Distribuir a lo alto', 'Distribute Vertically')]] : []),
       ].map(([v, label]) => ({ label, action: () => align(v) })))) : '',
+      button(t('More'), e => menu(e, [
+        full && selected.size && canRecognize() && { label: t('Convert to Text'), action: () => { if (requirePro()) toText(); } },
+        selected.size && canRecognize() && { label: es('Copiar como texto', 'Copy as Text'), action: () => { if (requirePro()) toText(true); } },
+        { label: t('Create Sticker'), action: () => more('sticker') },
+        { label: t('Copy as Picture'), action: () => more('copy') },
+        { label: t('Save Picture'), action: () => more('save') },
+        full && items().some(x => !x.ends) && { label: t('Bring to Front'), action: () => stack(items(), true) },
+        full && items().some(x => !x.ends) && { label: t('Send to Back'), action: () => stack(items(), false) },
+        full && selected.size && { label: t('Smoother'), action: smooth },
+        full && selected.size && { label: t('Straighten the Line'), action: straighten },
+        full && selected.size && { label: t('Even Out My Writing'), action: evenOut },
+      ])),
       button(t('Delete'), remove, { class: 'danger' }));
     root.append(frame, bar);
     // Encima del marco; si no cabe, debajo del tirador de giro.
     const bottom = (box.y + box.height) * z + margin;
     Object.assign(bar.style, { left: Math.max(0, Math.min(box.x * z - margin, width * z - bar.offsetWidth)) + 'px', top: (above ? box.y * z - margin - 40 : bottom + (full && loose ? 46 : 8)) + 'px' });
+    const seen = root.parentElement?.getBoundingClientRect().top ?? 0, at = bar.getBoundingClientRect().top;
+    if (at < seen) bar.style.top = parseFloat(bar.style.top) + seen - at + 4 + 'px';
   }
 
   let joining = null;
-  function join(from, to) {
-    const made = connectorShape(from, to);
+  function join(from, to, spot) {
+    let anchors;
+    // Si se soltó cerca de un borde, la línea queda anclada en ese mismo punto.
+    if (spot) {
+      const box = G.covered(to), u = (spot.x - box.x) / Math.max(box.width, 1), v = (spot.y - box.y) / Math.max(box.height, 1);
+      if (Math.min(u, 1 - u, v, 1 - v) < 0.2) anchors = [-1, -1, ...anchorOn(box, spot.x, spot.y)];
+    }
+    const made = connectorShape(from, to, { anchors });
     const line = M.newElement(device(), pageID, 'text', made.x, made.y, made.width, made.height);
-    Object.assign(line, { shape: made.shape, ends: [from.id, to.id], color: from.color, pdfIndex: from.pdfIndex });
+    Object.assign(line, { shape: made.shape, ends: [from.id, to.id], color: from.color, pdfIndex: from.pdfIndex }, anchors && { anchors });
     // Detrás de las cajas que une.
     line.createdAt = Math.min(from.createdAt, to.createdAt) - 0.001;
     line.stamp.isDeleted = true;
@@ -621,7 +843,8 @@ export function inkSurface(pageID, surface, mode) {
   }
   const connect = {
     start: e => { joining = e; toast(es('Toca el objeto con el que unirlo', 'Tap the object to join it to')); },
-    finish: e => { if (!joining || e.id === joining.id || e.ends) return false; const from = joining; joining = null; commit(null, [join(from, e)]); return true; },
+    finish: (e, event) => { if (!joining || e.id === joining.id || e.ends) return false; const from = joining; joining = null; commit(null, [join(from, e, event && at(event))]); return true; },
+    stack: (e, front) => stack([e], front),
     add: (e, side) => {
       const copy = { ...structuredClone(e), id: M.uuid(), stamp: M.newStamp(device()), createdAt: M.now(), text: '', isLocked: false };
       Object.assign(copy, neighbor(e, side));
@@ -634,11 +857,64 @@ export function inkSurface(pageID, surface, mode) {
   const others = id => surface.elements().filter(e => e.id !== id && !e.ends);
   /** Un cambio hecho en la ficha de un objeto, para poder deshacerlo. */
   const record = step => { undoStack.push({ elements: [], ...step }); redoStack.length = 0; };
+  /** Vuelve a trazar un conector tras curvarlo, anclarlo o doblarlo. */
+  function reshape(line, next) {
+    const [a, b] = line.ends.map(id => store.lib.elements[id]);
+    if (!a || !b) return;
+    const made = connectorShape(a, b, { ...line, ...next });
+    commit(null, [], [[line.id, { ...next, ...made }]]);
+  }
+  /** Al ordenar, cada conector tiene un punto en cada extremo y otro en medio para doblarlo. */
+  function handles() {
+    const all = surface.elements(), byID = new Map(all.map(e => [e.id, e]));
+    const nodes = [];
+    for (const line of all) {
+      if (line.ends?.length !== 2 || line.isLocked || !line.ends.every(id => byID.has(id))) continue;
+      const points = outlineOf(line.shape, line.x, line.y, line.width, line.height);
+      [points[0], middleOf(points), points.at(-1)].forEach(([x, y], part) => {
+        const handle = h('button', { class: 'connector-handle' + (part === 1 ? ' middle' : ''), style: `left:${x}px;top:${y}px`, title: t(part === 1 ? 'Bend Connector' : 'Move Connector End') });
+        handle.addEventListener('pointerdown', down => {
+          if (down.button !== 0) return;
+          down.preventDefault(); down.stopPropagation();
+          handle.setPointerCapture(down.pointerId);
+          const from = at(down);
+          let spot = null;
+          const move = m => {
+            const p = at(m);
+            if (!spot && Math.hypot(p.x - from.x, p.y - from.y) * scale() <= 3) return;
+            spot = p;
+            Object.assign(handle.style, { left: p.x + 'px', top: p.y + 'px' });
+          };
+          handle.addEventListener('pointermove', move);
+          handle.addEventListener('pointerup', up => {
+            handle.removeEventListener('pointermove', move);
+            const [a, b] = line.ends.map(id => byID.get(id));
+            if (!spot) return part === 1 && menu(up, [
+              { label: t(line.curved ? 'Right Angles' : 'Curved'), action: () => reshape(line, { curved: line.curved ? undefined : true }) },
+              { label: t('Reset Connector'), action: () => reshape(line, { bend: undefined, anchors: undefined }) },
+              { label: t('Delete'), danger: true, action: () => commit(null, [line.id]) },
+            ]);
+            if (part === 1) {
+              // El tirón se mide desde donde estaría la mitad por sí sola.
+              const plain = middleOf(connectorPath(G.covered(a), G.covered(b), { anchors: line.anchors, curved: line.curved }));
+              reshape(line, { bend: [spot.x - plain[0], spot.y - plain[1]] });
+            } else {
+              const end = part === 0 ? 0 : 2, anchors = line.anchors?.length === 4 ? [...line.anchors] : [-1, -1, -1, -1];
+              anchors.splice(end, 2, ...anchorOn(G.covered(part === 0 ? a : b), spot.x, spot.y));
+              reshape(line, { anchors });
+            }
+          }, { once: true });
+        });
+        nodes.push(handle);
+      });
+    }
+    return nodes;
+  }
   // Objetos
   async function showElements() {
     const nodes = [];
     for (const element of surface.elements()) nodes.push(await elementNode(pageID, element, mode, () => scale(), { ...connect, others, layer }, record));
-    layer.replaceChildren(...nodes);
+    layer.replaceChildren(...nodes, ...(mode.arrange ? handles() : []));
     mark();
     // Botón para abrir el archivo: queda por encima de la capa de escritura.
     root.querySelectorAll('.open-document').forEach(b => b.remove());
@@ -668,7 +944,18 @@ export function inkSurface(pageID, surface, mode) {
   }
   live.addEventListener('contextmenu', canvasMenu);
   requestAnimationFrame(() => refresh());
-  return { root, refresh, paste: full ? paste : null, undo: () => step(undoStack, redoStack), redo: () => step(redoStack, undoStack), get drawing() { return drawing; },
+  /** Escribir desde fuera del lienzo (la franja de zoom): puntos ya en coordenadas de la hoja. */
+  const written = {
+    point: (e, x, y, since) => ({ ...pointFor(e), x, y, t: (performance.now() - since) / 1000 }),
+    stroke: points => ({ ink: ink(), points: nib(points), transform: [1, 0, 0, 1, 0, 0] }),
+    async write(points) {
+      if (tools.tool === 'eraser') {
+        const hits = new Set(points.flatMap(p => erasable(p)));
+        if (hits.size) await commit({ removed: hits });
+      } else await commit({ added: [written.stroke(points)] });
+    },
+  };
+  return { showMath, checkSpelling, written, zoom: scale, root, refresh, replay, selectAll, clearKinds, paste: full ? paste : null, undo: () => step(undoStack, redoStack), redo: () => step(redoStack, undoStack), get drawing() { return drawing; },
     async exportPNG(background = '#fff') {
       const out = document.createElement('canvas');
       out.width = width * 2; out.height = height * 2;
@@ -694,10 +981,66 @@ const smooth = points => points.map((p, i) => {
   return { ...p, x: x / total, y: y / total };
 });
 
+/** El texto de un objeto con sus viñetas y resaltados. */
+const marked = text => objectText(text).map(p => (p.mark ? h('mark', null, p.text) : p.text));
+
+/** Dibuja un objeto en un lienzo, para las imágenes de lo elegido. */
+export async function drawElement(ctx, e) {
+  ctx.save();
+  ctx.translate(e.x + e.width / 2, e.y + e.height / 2);
+  ctx.rotate((e.angle ?? 0) * Math.PI / 180);
+  ctx.translate(-e.width / 2, -e.height / 2);
+  const write = (text, color, x, y, width, center) => {
+    const size = e.fontSize, step = e.lineHeight ?? size * 1.3;
+    ctx.font = `${size}px ${e.fontName ? `"${e.fontName}", ` : ''}-apple-system, "Segoe UI", sans-serif`;
+    ctx.textBaseline = 'top';
+    let line = [], wide = 0;
+    const flush = () => {
+      let at = x + (center ? (width - wide) / 2 : 0);
+      for (const word of line) {
+        const w = ctx.measureText(word.text).width;
+        if (word.mark) { ctx.fillStyle = '#ffd60a73'; ctx.fillRect(at, y, w, step); }
+        ctx.fillStyle = color; ctx.fillText(word.text, at, y + (step - size) / 2);
+        at += w;
+      }
+      line = []; wide = 0; y += step;
+    };
+    for (const part of objectText(text)) for (const piece of part.text.split(/(\n|\s+)/).filter(Boolean)) {
+      if (piece === '\n') { flush(); continue; }
+      const w = ctx.measureText(piece).width;
+      if (wide + w > width && line.length && piece.trim()) flush();
+      line.push({ text: piece, mark: part.mark }); wide += w;
+    }
+    if (line.length) flush();
+  };
+  if (e.shape) {
+    const image = new Image();
+    const svg = shapeSVG(e, '#' + (e.color ?? '1C1C1E')).replace('<svg width="100%" height="100%" overflow="visible">', `<svg xmlns="http://www.w3.org/2000/svg" width="${e.width + 6}" height="${e.height + 6}" viewBox="-3 -3 ${e.width + 6} ${e.height + 6}">`);
+    image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    await image.decode().catch(() => {});
+    if (image.naturalWidth) ctx.drawImage(image, -3, -3, e.width + 6, e.height + 6);
+    if (e.text) write(e.text, '#1c1c1e', 6, Math.max(0, (e.height - e.fontSize * 1.3 * e.text.split('\n').length) / 2), e.width - 12, true);
+  } else if (e.kind === 'image') {
+    const data = e.fileID && await jn.readBlob('img', e.fileID);
+    if (data) {
+      const bitmap = await createImageBitmap(new Blob([data])), f = Math.min(e.width / bitmap.width, e.height / bitmap.height);
+      ctx.drawImage(bitmap, (e.width - bitmap.width * f) / 2, (e.height - bitmap.height * f) / 2, bitmap.width * f, bitmap.height * f);
+    }
+  } else if (e.kind === 'sticky' || e.kind === 'tape') {
+    ctx.fillStyle = '#' + (e.color ?? 'FFE27A'); ctx.fillRect(0, 0, e.width, e.height);
+    if (e.kind === 'sticky') write(e.text, '#1c1c1e', 10, 10, e.width - 20);
+  } else if (e.kind === 'link') write(e.text || e.url || '', '#007aff', 0, 0, e.width);
+  else write(e.text, e.color ? '#' + e.color : '#1c1c1e', 0, 0, e.width);
+  ctx.restore();
+}
+
 const openCard = async e => {
   const id = e.url.slice(FILE_LINK.length);
   try { await jn.openAttachment(id, e.text || 'archivo'); } catch { toast(t('This file is still downloading.')); }
 };
+
+const connected = e => Object.values(store.lib.elements).some(x => !x.stamp.isDeleted && x.ends?.includes(e.id));
+const otherPages = pageID => M.outline(store.lib, store.lib.pages[pageID].sectionID).map(x => x.page).filter(x => x.id !== pageID && !x.pdf);
 
 async function elementNode(pageID, e, mode, scale, board, record) {
   const node = h('div', { class: `element ${e.kind} ${e.shape ? 'shape' : ''} ${e.ends ? 'connector' : ''}`, style: `left:${e.x}px;top:${e.y}px;width:${e.width}px;height:${e.height}px;font-size:${e.fontSize}px` });
@@ -709,7 +1052,7 @@ async function elementNode(pageID, e, mode, scale, board, record) {
     // Como la tinta: en modo oscuro lo negro se ve claro.
     node.innerHTML = shapeSVG(e, css(rgb('#' + (e.color ?? '1C1C1E')), 1, e.pdfIndex === undefined && darkPaper(store.lib.pages[pageID].tint)));
     // El rótulo de la figura, centrado.
-    if (e.text) node.append(h('span', { class: 'label' }, e.text));
+    if (e.text) node.append(h('span', { class: 'label' }, h('span', null, marked(e.text))));
   } else if (e.kind === 'image' && e.url?.startsWith(FILE_LINK) && /\.(mp4|mov|m4v)$/i.test(e.text)) {
     // El video se ve dentro de la página.
     const url = await blobURL('img', e.url.slice(FILE_LINK.length), 'video/mp4');
@@ -725,7 +1068,7 @@ async function elementNode(pageID, e, mode, scale, board, record) {
   } else if (e.kind === 'sticky') {
     node.style.backgroundColor = '#' + (e.color ?? 'FFE27A');
     if (e.pattern) node.classList.add('pattern-' + (e.pattern === 'grid' ? 'grid' : 'lined'));
-    node.textContent = e.text;
+    node.append(...marked(e.text));
     if (e.author) node.append(h('small', { class: 'author' }, e.author));
   }
   else if (e.kind === 'tape') {
@@ -740,7 +1083,7 @@ async function elementNode(pageID, e, mode, scale, board, record) {
       if (e.targetPageID) dispatchEvent(new CustomEvent('open-page', { detail: e.targetPageID }));
       else if (e.url) jn.openExternal(/^[a-z]+:/i.test(e.url) ? e.url : 'https://' + e.url);
     });
-  } else { node.textContent = e.text; if (e.color) node.style.color = '#' + e.color; }
+  } else { node.append(...marked(e.text)); if (e.color) node.style.color = '#' + e.color; }
 
   const handle = h('i', { class: 'resize' });
   node.append(handle);
@@ -748,7 +1091,7 @@ async function elementNode(pageID, e, mode, scale, board, record) {
     if (!mode.arrange || e.isLocked || e.ends || event.button !== 0) return;
     event.preventDefault();
     node.setPointerCapture(event.pointerId);
-    if (board.finish(e)) return;
+    if (board.finish(e, event)) return;
     const resizing = event.target === handle, from = { x: event.clientX, y: event.clientY, ...e };
     let next = null;
     const move = m => {
@@ -773,8 +1116,8 @@ async function elementNode(pageID, e, mode, scale, board, record) {
       if (resizing) update('elements', e.id, r => Object.assign(r, next)); else board.moved(e.id, e, next);
     }, { once: true });
   });
-  node.addEventListener('dblclick', () => editElement(e.id, record));
-  node.addEventListener('contextmenu', event => menu(event, [
+  node.addEventListener('dblclick', () => { if (!mode.locked) editElement(e.id, record); });
+  node.addEventListener('contextmenu', event => mode.locked ? event.preventDefault() : menu(event, [
     { label: t('Edit'), action: () => editElement(e.id, record) },
     e.url?.startsWith(FILE_LINK) && { label: es('Abrir', 'Open'), action: () => openCard(e) },
     ...(e.url?.startsWith(FILE_LINK) ? originalItems(e) : []),
@@ -790,7 +1133,11 @@ async function elementNode(pageID, e, mode, scale, board, record) {
     !e.ends && { label: es('Añadir conectada', 'Add Connected'), items: [['right', es('A la derecha', 'Right')], ['bottom', es('Abajo', 'Below')], ['left', es('A la izquierda', 'Left')], ['top', es('Arriba', 'Above')]]
       .map(([side, label]) => ({ label, action: () => board.add(e, side) })) },
     !e.ends && { label: es('Conectar con…', 'Connect to…'), action: () => board.start(e) },
+    !e.ends && { label: t('Bring to Front'), action: () => board.stack(e, true) },
+    !e.ends && { label: t('Send to Back'), action: () => board.stack(e, false) },
+    !e.ends && !connected(e) && otherPages(pageID).length && { label: t('Move to Page'), items: otherPages(pageID).map(x => ({ label: x.title || t('Untitled'), action: () => update('elements', e.id, r => { r.pageID = x.id; delete r.pdfIndex; }) })) },
     !e.ends && { label: t('Duplicate'), action: () => { const copy = { ...structuredClone(e), id: M.uuid(), stamp: M.newStamp(device()), createdAt: M.now(), x: e.x + 24, y: e.y + 24 }; store.lib.elements[copy.id] = copy; changed(); } },
+    { label: t(e.isLocked ? 'Unlock' : 'Lock Position'), action: () => update('elements', e.id, r => { r.isLocked = !r.isLocked; }) },
     { label: t('Delete'), danger: true, action: () => update('elements', e.id, r => { r.stamp.isDeleted = true; }) },
   ].filter(Boolean)));
   return node;
@@ -812,7 +1159,8 @@ function corners(kind) {
 export function shapeSVG(e, color = '#' + (e.color ?? '1C1C1E')) {
   const [kind, ...n] = e.shape.split(/[ ,:]+/), W = e.width, H = e.height;
   const [x1, y1, x2, y2] = n.length >= 4 ? n.map(Number) : [0, 0, 1, 1];
-  const stroke = `fill="none" stroke="${color}" stroke-width="3"`, polygon = corners(kind);
+  const paint = e.fill && !e.ends ? `fill="#${e.fill}" fill-opacity="0.45"` : 'fill="none"';
+  const stroke = `${paint} stroke="${color}" stroke-width="3"`, polygon = corners(kind);
   const elbow = kind === 'elbow' && outlineOf(e.shape, 0, 0, W, H).map(p => p.join()).join(' ');
   const body = kind === 'rectangle' ? `<rect width="${W}" height="${H}" ${stroke}/>`
     : kind === 'rounded' ? `<rect width="${W}" height="${H}" rx="${Math.min(W, H) * 0.25}" ${stroke}/>`
@@ -865,11 +1213,16 @@ export function editElement(id, record) {
   if (!e) return;
   const draft = structuredClone(e);
   const field = (label, control) => h('label', { class: 'row' }, label, control);
+  const words = h('textarea', { oninput: v => { draft.text = v.target.value; } }, e.text);
+  const rewrite = text => { words.value = draft.text = text; };
   const content = h('div', { class: 'form' },
     ['text', 'sticky'].includes(e.kind) && !e.shape && field(t('Font'), h('span', null, fontSelect(e, draft))),
     e.shape && !e.ends && field(t('Shape'), h('select', { onchange: v => { const k = v.target.value, ends = e.shape.split(' ').slice(1).join(' '); draft.shape = k === 'line' || k === 'arrow' ? k + ' ' + (ends || '0.050 0.500 0.950 0.500') : k; } },
       SHAPES.map(k => h('option', { value: k, selected: e.shape.split(' ')[0] === k }, t(k[0].toUpperCase() + k.slice(1)))))),
-    !['image', 'tape'].includes(e.kind) && !e.shape && h('textarea', { oninput: v => { draft.text = v.target.value; } }, e.text),
+    !['image', 'tape'].includes(e.kind) && !e.shape && words,
+    ['text', 'sticky'].includes(e.kind) && !e.shape && h('div', { class: 'row-buttons' },
+      h('button', { onclick: () => rewrite(toggleBullets(words.value)) }, t('Bulleted List')),
+      h('button', { onclick: () => rewrite(toggleHighlight(words.value, words.selectionStart, words.selectionEnd)) }, t('Highlight Words'))),
     e.kind === 'link' && field(t('Web Address'), h('input', { value: e.url ?? '', oninput: v => { draft.url = v.target.value || undefined; } })),
     e.kind === 'link' && field(t('Or Page'), h('select', { onchange: v => { draft.targetPageID = v.target.value || undefined; } },
       h('option', { value: '' }, t('None')), M.livePages(store.lib).filter(p => p.id !== e.pageID).map(p => h('option', { value: p.id, selected: p.id === e.targetPageID }, p.title || t('Untitled'))))),
@@ -879,15 +1232,20 @@ export function editElement(id, record) {
     (e.shape || e.kind === 'sticky') && !e.ends && field(es('Giro (grados)', 'Rotation (degrees)'), h('input', { type: 'number', min: -360, max: 360, step: 15, value: e.angle ?? 0, oninput: v => { draft.angle = +v.target.value % 360 || undefined; } })),
     e.kind === 'sticky' && field(t('Paper'), h('select', { onchange: v => { draft.pattern = v.target.value || undefined; } }, [['', 'Plain'], ['lined', 'Lined'], ['grid', 'Grid']].map(([v, l]) => h('option', { value: v, selected: (e.pattern ?? '') === v }, t(l))))),
     e.kind === 'sticky' && field(t('Author'), h('input', { value: e.author ?? '', oninput: v => { draft.author = v.target.value || undefined; } })),
+    e.shape && !e.ends && !/^(line|arrow)/.test(e.shape) && field(t('Fill'), h('select', { onchange: v => { draft.fill = v.target.value || undefined; } },
+      h('option', { value: '' }, t('None')), ELEMENT_COLORS.map(c => h('option', { value: c, selected: e.fill === c, style: 'background:#' + c }, '⬤ #' + c)))),
+    e.kind === 'comment' && field(t('Resolved'), h('input', { type: 'checkbox', checked: !!e.isResolved, onchange: v => { draft.isResolved = v.target.checked || undefined; } })),
     field(t('Lock Position'), h('input', { type: 'checkbox', checked: e.isLocked, onchange: v => { draft.isLocked = v.target.checked; } })));
   sheet(t('Edit'), content, { buttons: close => [
     h('button', { class: 'danger', onclick: () => { close(); update('elements', id, r => { r.stamp.isDeleted = true; }); record?.({ elements: [id] }); } }, t('Delete')),
     h('button', { class: 'primary', onclick: () => {
       close();
-      const now = store.lib.elements[id], keys = ['fontName', 'shape', 'text', 'url', 'targetPageID', 'fontSize', 'color', 'isLocked', 'angle', 'pattern', 'author'].filter(k => draft[k] !== now[k]);
+      // Una dirección escrita sola en el cuadro lo vuelve un enlace.
+      const made = linkified(draft);
+      const now = store.lib.elements[id], keys = ['kind', 'fontName', 'shape', 'text', 'url', 'targetPageID', 'fontSize', 'color', 'isLocked', 'angle', 'pattern', 'author', 'fill', 'isResolved'].filter(k => made[k] !== now[k]);
       if (!keys.length) return;
       const before = Object.fromEntries(keys.map(k => [k, now[k]]));
-      update('elements', id, r => { for (const k of keys) if (draft[k] !== undefined) r[k] = draft[k]; else delete r[k]; });
+      update('elements', id, r => { for (const k of keys) if (made[k] !== undefined) r[k] = made[k]; else delete r[k]; });
       record?.({ places: [[id, before]] });
     } }, t('Save')),
   ] });
@@ -917,7 +1275,9 @@ export async function addPicture(pageID, file, place, width) {
   const c = new OffscreenCanvas(Math.round(bitmap.width * k), Math.round(bitmap.height * k));
   c.getContext('2d').drawImage(bitmap, 0, 0, c.width, c.height);
   const png = /\.png$/i.test(file.name);
-  const data = new Uint8Array(await (await c.convertToBlob({ type: png ? 'image/png' : 'image/jpeg', quality: 0.85 })).arrayBuffer());
+  // Un GIF se guarda tal cual para que siga moviéndose, si no es enorme.
+  const gif = /\.gif$/i.test(file.name) && file.data.byteLength < 8e6;
+  const data = gif ? new Uint8Array(file.data) : new Uint8Array(await (await c.convertToBlob({ type: png ? 'image/png' : 'image/jpeg', quality: 0.85 })).arrayBuffer());
   const box = pictureBox(pageID, c, place, width);
   const element = M.newElement(device(), pageID, 'image', box.x, box.y, box.width, box.height);
   element.fileID = await jn.putBlob('img', data);
@@ -941,7 +1301,16 @@ export function addMenu(pageID, place, added, typed = added) {
   return [
     { label: t('Text Box'), action: () => add('text', 220, 80) },
     { label: t('Sticky Note'), action: () => add('sticky', 180, 140) },
+    { label: t('Equation'), action: async () => {
+      const [source] = await ask('LaTeX', [{ value: 'x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}' }]) ?? [];
+      const drawn = source && equationCanvas(source);
+      if (!drawn) return;
+      const png = await new Promise(done => drawn.toBlob(done, 'image/png'));
+      await addPicture(pageID, { name: 'ecuacion.png', data: new Uint8Array(await png.arrayBuffer()) }, place(), Math.min(700, drawn.width / 3));
+      added();
+    } },
     { label: t('Tape'), action: () => add('tape', 200, 32) },
+    { label: t('Take Photo'), action: async () => { const f = await takePhoto(); if (f) { await addPicture(pageID, f, place()); added(); } } },
     { label: t('Photo'), action: async () => { const [f] = await jn.openFiles({ title: t('Photo'), extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] }); if (f) { await addPicture(pageID, f, place()); added(); } } },
     { label: t('Sticker Library'), action: () => stickerCatalog(async file => { await addPicture(pageID, file, place(), file.picture ? undefined : 360); added(); }) },
     { label: t('Stickers'), items: ['⭐️', '✅', '❗️', '❓', '💡', '📌', '🔥', '❤️', '👍', '🎯', '📅', '🏆'].map(s => ({ label: s, action: () => add('text', 72, 72, { text: s, fontSize: 56 }) })) },
@@ -951,7 +1320,7 @@ export function addMenu(pageID, place, added, typed = added) {
     } })) },
     !refusesDocuments(pageID) && { label: t('Document (Word, Excel, PowerPoint, PDF)'), items: (() => {
       const pick = async asPages => {
-        const extensions = asPages ? ['pdf'] : ['docx', 'xlsx', 'pptx', 'pdf', 'rtf', 'txt', 'md', 'csv', 'mp4', 'mov', 'm4v'];
+        const extensions = asPages ? (jn.htmlToPDF ? ['pdf', 'docx', 'xlsx', 'pptx', 'rtf'] : ['pdf']) : ['docx', 'xlsx', 'pptx', 'pdf', 'rtf', 'txt', 'md', 'csv', 'mp4', 'mov', 'm4v'];
         const [file] = await jn.openFiles({ title: t('Document (Word, Excel, PowerPoint, PDF)'), extensions });
         if (!file) return;
         const p = place();
@@ -964,7 +1333,7 @@ export function addMenu(pageID, place, added, typed = added) {
         typed();
       };
       return [{ label: t('As a Preview That Opens'), action: () => pick(false) },
-        store.lib.pages[pageID]?.pdf ? null : { label: t('All Its Sheets, to Write On') + ' (PDF)', action: () => pick(true) },
+        store.lib.pages[pageID]?.pdf ? null : { label: t('All Its Sheets, to Write On'), action: () => pick(true) },
         store.lib.pages[pageID]?.pdf ? null : { label: t('As Editable Text'), action: () => bring('text') },
         store.info.platform === 'web' ? null : { label: t('Attach and Edit the Original'), action: () => bring('edit') }].filter(Boolean);
     })() },
@@ -974,11 +1343,37 @@ export function addMenu(pageID, place, added, typed = added) {
       added();
     } })) },
     { label: t('Link'), action: () => add('link', 220, 30) },
+    { label: t('Paste Link'), action: async () => {
+      const address = webAddress(await navigator.clipboard.readText().catch(() => ''));
+      if (!address) return toast(es('No hay una dirección web copiada.', 'There is no web address to paste.'));
+      add('link', 320, 30, { url: address, text: address });
+    } },
     { label: t('Comment'), action: () => add('comment', 34, 30) },
     { label: t('Table of Contents'), action: () => {
-      const page = store.lib.pages[pageID];
-      const text = M.outline(store.lib, page.sectionID).filter(x => x.page.id !== pageID).map(x => '• ' + (x.page.title || t('Untitled'))).join('\n');
-      add('text', 300, 40 + text.split('\n').length * 22, { text: text || '—' });
+      const page = store.lib.pages[pageID], from = place();
+      // Cada renglón es un enlace que abre su página.
+      M.outline(store.lib, page.sectionID).filter(x => x.page.id !== pageID).forEach((x, i) => {
+        const element = { ...M.newElement(device(), pageID, 'link', from.x + x.depth * 18, from.y + i * 26, 300, 24), text: '• ' + (x.page.title || t('Untitled')), targetPageID: x.page.id };
+        if (from.pdfIndex !== undefined) element.pdfIndex = from.pdfIndex;
+        store.lib.elements[element.id] = element;
+      });
+      changed();
+      added();
     } },
   ];
+}
+
+/** La miniatura de lo escrito a mano, para las tarjetas y el panel de páginas. */
+export function inkThumb(page) {
+  const c = h('canvas', { class: 'ink-thumb', width: 320, height: 360 });
+  drawingFor(page.inkID).then(drawing => {
+    if (!drawing?.strokes.length) return;
+    let right = 700, top = Infinity;
+    for (const stroke of drawing.strokes) for (const p of samples(stroke)) { right = Math.max(right, p.x + 20); top = Math.min(top, p.y); }
+    const ctx = c.getContext('2d'), k = c.width / right;
+    ctx.scale(k, k);
+    ctx.translate(0, -Math.max(0, top - 20));
+    for (const stroke of drawing.strokes) drawStroke(ctx, stroke);
+  }, () => {});
+  return c;
 }

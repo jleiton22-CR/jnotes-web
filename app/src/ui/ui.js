@@ -24,7 +24,11 @@ export function t(key, ...args) {
   return (table[key] ?? key).replace(/%(\d\$)?(lld|@)/g, () => args[i++] ?? '');
 }
 /** Para textos propios de Windows que no existen en la app de Mac. */
-export const es = (spanish, english) => (document.documentElement.lang === 'es' ? spanish : english);
+export const es = (spanish, english, ...args) => {
+  if (document.documentElement.lang !== 'es') return t(english, ...args);
+  let i = 0;
+  return spanish.replace(/%(\d\$)?(lld|@)/g, () => args[i++] ?? '');
+};
 
 export function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -36,7 +40,7 @@ export function h(tag, attrs, ...children) {
     else if (key in el && typeof value !== 'string') el[key] = value;
     else el.setAttribute(key, value === true ? '' : value);
   }
-  el.append(...children.flat(3).filter(c => c !== undefined && c !== null && c !== false));
+  el.append(...children.flat(Infinity).filter(c => c !== undefined && c !== null && c !== false));
   return el;
 }
 
@@ -59,6 +63,8 @@ export function menu(event, items) {
   };
   build(items, box);
   document.body.append(box);
+  // Un menú más alto que la ventana se desplaza; sus submenús se abren dentro.
+  box.classList.toggle('scroll', box.offsetHeight > innerHeight - 16);
   const anchor = event.currentTarget instanceof Element && event.type === 'click' ? event.currentTarget.getBoundingClientRect() : null;
   const x = anchor ? anchor.left : event.clientX, y = anchor ? anchor.bottom + 4 : event.clientY;
   box.style.left = Math.min(x, innerWidth - box.offsetWidth - 8) + 'px';
@@ -71,22 +77,27 @@ export function menu(event, items) {
   }));
 }
 
-export function sheet(title, content, { wide = false, buttons } = {}) {
-  const dialog = h('dialog', { class: wide ? 'wide' : '' });
+export function sheet(title, content, { wide = false, side = false, buttons } = {}) {
+  // El panel lateral no tapa la página: se puede leer y escribir mientras está abierto.
+  if (side) document.querySelectorAll('dialog.side').forEach(d => d.close());
+  const dialog = h('dialog', { class: side ? 'side' : wide ? 'wide' : '' });
   const close = () => { dialog.close(); dialog.remove(); };
   dialog.append(h('header', null, h('h2', null, title), h('button', { onclick: close }, t('Done'))),
     h('div', { class: 'sheet-body' }, content), buttons ? h('footer', null, buttons(close)) : '');
   dialog.addEventListener('cancel', e => { e.preventDefault(); close(); });
-  dialog.addEventListener('close', () => dialog.remove());
+  dialog.addEventListener('close', () => { dialog.remove(); if (side) document.body.classList.toggle('has-side', !!document.querySelector('dialog.side')); });
   document.body.append(dialog);
-  dialog.showModal();
+  if (side) { dialog.show(); document.body.classList.add('has-side'); }
+  else dialog.showModal();
   return { close, dialog };
 }
 
 /** Pide uno o varios valores; devuelve null si se cancela. */
 export function ask(title, fields, { ok = t('Save'), message, danger } = {}) {
   return new Promise(resolve => {
-    const inputs = fields.map(f => h('input', { type: f.type ?? 'text', value: f.value ?? '', placeholder: f.label ?? '' }));
+    // Con `options` es una lista para elegir: [[valor, texto]].
+    const inputs = fields.map(f => f.options ? h('select', { title: f.label }, f.options.map(([value, text]) => h('option', { value }, text)))
+      : h('input', { type: f.type ?? 'text', value: f.value ?? '', placeholder: f.label ?? '' }));
     let done = false;
     const finish = value => { if (done) return; done = true; dialog.close(); dialog.remove(); resolve(value); };
     const dialog = h('dialog', { class: 'ask' },
@@ -97,7 +108,7 @@ export function ask(title, fields, { ok = t('Save'), message, danger } = {}) {
     dialog.addEventListener('cancel', e => { e.preventDefault(); finish(null); });
     document.body.append(dialog);
     dialog.showModal();
-    inputs[0]?.select();
+    inputs[0]?.select?.();
   });
 }
 export const confirmBox = async (title, message, ok) => (await ask(title, [], { ok, message, danger: true })) !== null;

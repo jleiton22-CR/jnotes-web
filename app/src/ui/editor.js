@@ -9,7 +9,7 @@ import { askUse, addToPage, documentItems } from './editing.js';
 import { isDocument } from './documents.js';
 import { vaultOf } from '../core/vault.js';
 import { store, device, changed, update, subscribe, drawingFor, storeDrawing, flush, saveSettings, keepVersion } from './store.js';
-import { h, t, es, menu, ask, toast, blobURL, formatDate, labelName, COLOR_LABELS } from './ui.js';
+import { h, t, es, menu, ask, sheet, toast, blobURL, formatDate, labelName, COLOR_LABELS } from './ui.js';
 import { requirePro } from './pro.js';
 import { turnGesture } from './turn.js';
 import { richEditor } from './richeditor.js';
@@ -19,10 +19,13 @@ import { sheetPoints, SHEETS } from '../core/connect.js';
 import { doneTypingButton } from './pens.js';
 import { inkSurface, toolPalette, addMenu, addPicture, paperPattern, shapesFromDrawing } from './canvas.js';
 import * as tool from './tools.js';
+import { inkText, canRecognize } from './handwriting.js';
 import { diagram } from './diagram.js';
 import { reader } from './reader.js';
 import { pageStrip } from './strip.js';
 import { openCompanion } from './companion.js';
+import { zoomStrip } from './zoomstrip.js';
+import { writingWindow } from './writingwindow.js';
 import { imported, importFont } from './fonts.js';
 
 export const PAPERS = [['', 'Blank'], ['lined', 'Lined'], ['narrow', 'Narrow Lines'], ['grid', 'Grid'], ['squared', 'Large Squares'], ['dotted', 'Dotted'], ['cornell', 'Cornell'], ['checklist', 'Checklist'], ['music', 'Music Staff'], ['isometric', 'Isometric'],
@@ -51,9 +54,10 @@ export function pageEditor(pageID, back) {
   let writing = !!(carry || page.isBoard || page.inkID || M.elementsOf(store.lib, pageID).length);
   carry = false;
   const mode = { draw: true, arrange: false };
+  const zooming = {};
   let surface = null, rich = null, checklist = null, title = null, shownInk = null, shownLayer, readOnly = false, zoomed = 1;
   const layerFile = () => { const l = store.lib.elements[activeLayer.get(pageID)]; return l && !l.stamp.isDeleted ? l.fileID : undefined; };
-  const recorder = tool.audioBar(pageID);
+  const recorder = tool.audioBar(pageID, state => surface?.replay(state));
   const current = () => store.lib.pages[pageID];
 
   function toolbar() {
@@ -66,12 +70,12 @@ export function pageEditor(pageID, back) {
       writing && doneTypingButton(() => { mode.arrange = false; surface.refresh(); }),
       h('span', { class: 'grow' }),
       recorder.button,
-      h('button', { onclick: e => menu(e, addMenu(pageID, insertionPoint, () => { writing = true; mode.arrange = true; build(); }, () => { writing = false; build(); })) }, '⊕ ' + t('Add to Page')),
-      writing && h('button', { class: mode.arrange ? 'on' : '', onclick: () => { mode.arrange = !mode.arrange; build(); } }, '✥ ' + t('Arrange Objects')),
+      !readOnly && h('button', { onclick: e => menu(e, addMenu(pageID, insertionPoint, () => { writing = true; mode.arrange = true; build(); }, () => { writing = false; build(); })) }, '⊕ ' + t('Add to Page')),
+      writing && !readOnly && h('button', { class: mode.arrange ? 'on' : '', onclick: () => { mode.arrange = !mode.arrange; build(); } }, '✥ ' + t('Arrange Objects')),
       starButton(p, build),
       h('button', { title: t('Split View'), onclick: () => dispatchEvent(new CustomEvent('split')) }, '◫'),
       h('button', { onclick: () => tool.assistant(pageID), title: t('Assistant') }, '✨'),
-      h('button', { onclick: e => menu(e, tool.exportMenu(pageID, surface)) }, '⇪ ' + t('Export')),
+      h('button', { 'data-action': 'export', onclick: e => menu(e, tool.exportMenu(pageID, surface)) }, '⇪ ' + t('Export')),
       h('button', { title: es('Páginas', 'Pages'), onclick: () => pagesPanel(pageID, PAPERS) }, '▦'),
       h('button', { onclick: e => menu(e, more()) }, '⋯'));
   }
@@ -139,7 +143,8 @@ export function pageEditor(pageID, back) {
         btn('☐', t('Task'), cmd(R.block, 'list:- [ ]')),
         btn('⇤', t('Decrease Indent'), cmd(R.indent, -1)), btn('⇥', t('Increase Indent'), cmd(R.indent, 1)),
         btn('A↓Z', t('Sort'), cmd(R.sortLines)),
-        btn('¶', t('Show Paragraph Marks'), () => rich.toggleMarks())),
+        btn('¶', t('Show Paragraph Marks'), () => rich.toggleMarks()),
+        drop('☑ ▾', t('Mark Line'), () => [['☐', 'Task'], ['☑', 'Done'], ['❗', 'Important'], ['❓', 'Question']].map(([mark, name]) => ({ label: `${mark} ${t(name)}`, action: cmd(markLine, mark) })))),
       h('span', { class: 'group' },
         btn('⯇', t('Align Left'), cmd(R.align, null)), btn('≡', t('Center'), cmd(R.align, 'center')), btn('⯈', t('Align Right'), cmd(R.align, 'right')), btn('☰', t('Justify'), cmd(R.align, 'justify')),
         drop('↕ ▾', t('Line Spacing'), () => ['1.0', '1.15', '1.5', '2.0', '3.0'].map(v => ({ label: v, action: cmd(R.setLine, 'spacing', v === '1.0' ? null : 'lh:' + v) }))),
@@ -255,9 +260,10 @@ export function pageEditor(pageID, back) {
     const bar = toolPalette(() => { mode.arrange = false; surface.refresh(); }, () => [surface],
       h('button', { title: t('Insert'), onclick: e => menu(e, [store.clipping && { label: t('Paste'), action: () => surface.paste() }, ...addMenu(pageID, insertionPoint, () => { mode.arrange = true; build(); }, () => { writing = false; build(); })].filter(Boolean)) }, '⊕', h('small', null, t('Insert'))));
     if (!vaultOf(store.lib, p)) bar.append(h('button', { class: writingOn ? 'on' : '', title: t('Layers'), onclick: e => menu(e, layersMenu(pageID, build)) }, '❏'));
-    const zoom = h('input', { type: 'range', class: 'zoom', min: 0.25, max: 3, step: 0.05, value: zoomed, title: t('Zoom Window'), oninput: e => { zoomed = +e.target.value; surface.refresh(); } });
-    bar.append(zoom);
-    return h('div', { class: 'write' }, readOnly ? '' : bar, scroll);
+    const zoom = h('input', { type: 'range', class: 'zoom', min: 0.25, max: 3, step: 0.05, value: zoomed, title: es('Zoom', 'Zoom'), oninput: e => { zoomed = +e.target.value; surface.refresh(); } });
+    bar.append(h('button', { 'data-action': 'zoom-window', class: zooming.on ? 'on' : '', title: t('Zoom Window') + ' (Ctrl+Shift+K)', onclick: () => { zooming.on = !zooming.on; build(); } }, '🔍'), zoom);
+    const strip = zooming.on && !readOnly ? zoomStrip(surface, scroll, p.isBoard ? 8000 : sheetPoints(p.sheet)?.width ?? 700, zooming, () => { zooming.on = false; build(); }) : '';
+    return h('div', { class: 'write' }, readOnly ? '' : bar, scroll, strip);
   }
 
   let generation = 0, drawFiles = () => {};
@@ -275,14 +281,40 @@ export function pageEditor(pageID, back) {
       let model = null;
       rich = richEditor({ suggest: predicting ? before => predict(model ??= buildModel([...M.livePages(store.lib).filter(p => canSaveCopies(p)).map(p => R.plain(p.body)), ...Array(3).fill((store.settings.dictionaryWords ?? []).join('\n'))]), before) : null, onCell: (range, cell, event) => cellAction(range, cell, event), onSlash: offerBlocks, answers: store.settings.mathSuggestions ?? true, value: page.body, spanish: M.localeOf(store.lib, page).startsWith('es'), placeholder: es('Escribe aquí…', 'Start typing…'),
         onChange: text => update('pages', pageID, p => { p.body = text; }, 'typing') });
+      if (readOnly) rich.field.contentEditable = 'false';
       checklist = h('div', { class: 'checklist' });
-      body = h('div', { class: 'type' }, ribbon(), h('div', { class: 'type-scroll' }, rich.el, attachments(), checklist, backlinks()));
+      body = h('div', { class: 'type' + (readOnly ? ' locked' : '') }, readOnly ? '' : ribbon(), h('div', { class: 'type-scroll' }, rich.el, attachments(), checklist, backlinks()));
     }
     if (mine !== generation) return;
     root.replaceChildren(toolbar(), h('div', { class: 'heading' }, title, date), body, recorder.el);
     drawChecklist();
   }
   const toolbarBack = () => h('header', { class: 'toolbar' }, h('button', { onclick: back }, '‹ ' + t('Back')));
+
+  async function fromPicture(from) {
+    const [file] = await jn.openFiles({ title: t('Photo'), extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] });
+    if (!file) return;
+    const page = M.newPage(device(), from.sectionID, (file.name ?? '').replace(/\.[^.]+$/, ''));
+    store.lib.pages[page.id] = page;
+    await addPicture(page.id, file, { x: 40, y: 40 }, 660);
+    changed();
+    dispatchEvent(new CustomEvent('open-page', { detail: page.id }));
+  }
+  async function clearPage() {
+    const r = await ask(t('Clear Page'), [['Handwriting'], ['Highlighter'], ['Objects']].map(([label]) => ({ label: t(label), options: [['1', t('Delete')], ['', t('Keep')]] })), { ok: t('Delete') });
+    const kinds = ['ink', 'marker', 'objects'].filter((_, i) => r?.[i]);
+    if (!kinds.length) return;
+    if (!writing) { writing = true; await build(); }
+    await surface?.clearKinds(kinds);
+  }
+
+  /** Pone la marca al principio del renglón, cambia otra o quita la misma, como «Marcar línea» de Apple. */
+  function markLine(mark, text, [a]) {
+    const from = a ? text.lastIndexOf('\n', a - 1) + 1 : 0, at = from + /^[ \t]*/.exec(text.slice(from))[0].length;
+    const had = /^[☐☑❗❓] ?/u.exec(text.slice(at))?.[0] ?? '', piece = had.startsWith(mark) ? '' : mark + ' ';
+    const next = text.slice(0, at) + piece + text.slice(at + had.length), caret = Math.max(at + piece.length, a + piece.length - had.length);
+    return { text: next, selection: [caret, caret] };
+  }
 
   // La fila se redibuja sola: un archivo editado fuera cambia mientras la nota está abierta.
   function attachments() {
@@ -351,9 +383,27 @@ export function pageEditor(pageID, back) {
       { label: t('Immersive Reader'), action: () => reader(R.plain(p.body || p.inkText), M.localeOf(store.lib, p)) },
       { label: t('Graph'), action: () => tool.graph() },
       { label: t('Attach File'), disabled: sealed, action: attach },
-      { label: t('Translate'), action: () => requirePro() && jn.openExternal(`https://translate.google.com/?sl=auto&op=translate&text=${encodeURIComponent(R.plain(p.body).slice(0, 4000))}`), hint: es('en la web', 'web') },
+      { label: t('Translate'), action: () => tool.translate(pageID) },
       { label: t('Diagram'), action: () => diagram(p) },
       { label: t('Version History'), action: () => tool.historySheet(pageID, build) },
+      canRecognize() && { label: es('Escritura a texto', 'Handwriting to Text'), disabled: sealed || !p.inkID, action: async () => {
+        if (!requirePro()) return;
+        const drawing = await drawingFor(p.inkID);
+        if (!drawing) return toast(t('Handwriting is still downloading'));
+        const text = await inkText(drawing.strokes);
+        if (text) { keepVersion(pageID); update('pages', pageID, x => { x.body = x.body ? x.body + '\n\n' + text : text; }); writing = false; build(); }
+      } },
+      canRecognize() && { label: es('Resolver cuentas escritas', 'Solve Handwritten Math'), disabled: sealed || !p.inkID, action: async () => {
+        if (!writing) await setMode(true);
+        for (let i = 0; i < 20 && !surface; i++) await new Promise(r => setTimeout(r, 100));
+        surface?.showMath();
+      } },
+      canRecognize() && { label: es('Mostrar resultados al escribir', 'Show Math Results'), checked: !!store.settings.mathResults, action: () => { saveSettings({ mathResults: !store.settings.mathResults }); if (store.settings.mathResults) surface?.showMath(true); else document.querySelectorAll('.ink-answer').forEach(n => n.remove()); } },
+      canRecognize() && { label: es('Revisar ortografía a mano', 'Check Handwriting Spelling'), disabled: sealed || !p.inkID, action: async () => {
+        if (!writing) await setMode(true);
+        for (let i = 0; i < 20 && !surface; i++) await new Promise(r => setTimeout(r, 100));
+        surface?.checkSpelling();
+      } },
       { label: t('Drawing to Shapes'), disabled: sealed || !p.inkID, action: toShapes },
       { label: t('Gestures'), items: [['circleSelects', true, 'Circle and Hold to Select'], ['holdShapes', true, 'Draw and Hold Makes a Shape'], ['scribbleErases', false, 'Scribble to Erase']]
         .map(([key, fallback, label]) => ({ label: t(label), checked: store.settings[key] ?? fallback, action: () => saveSettings({ [key]: !(store.settings[key] ?? fallback) }) })) },
@@ -370,11 +420,24 @@ export function pageEditor(pageID, back) {
       { label: es('Girar página', 'Rotate Page'), disabled: !!p.isBoard || !sheetPoints(p.sheet), action: () => rotatePage(pageID).then(() => { writing = true; build(); }) },
       ...pageActions(pageID, PAPERS),
       { label: t('All Pages'), disabled: !!p.isBoard, action: () => pageStrip(pageID) },
+      { label: t('Line Darkness'), items: [['Faint', 0], ['Normal', 1], ['Strong', 2]].map(([l, v]) => ({ label: t(l), checked: (store.settings.lineStrength ?? 1) === v, action: () => { saveSettings({ lineStrength: v }); build(); } })) },
       { label: t('Line Spacing'), items: [['Tight', 0.75], ['Normal', 1], ['Wide', 1.35]].map(([l, v]) => ({ label: t(l), checked: (p.lineScale ?? 1) === v, action: () => { update('pages', pageID, x => { x.lineScale = v; }); build(); } })) },
       { label: t('Page Language'), items: ['es-ES', 'es-US', 'es-MX', 'en-US', 'en-GB', 'fr-FR', 'de-DE', 'it-IT', 'pt-BR', 'ja-JP', 'zh-CN', 'ko-KR'].map(code => ({ label: new Intl.DisplayNames(document.documentElement.lang, { type: 'language' }).of(code), checked: M.localeOf(store.lib, p) === code, action: () => update('pages', pageID, x => { x.primaryLocale = code; }) })) },
       labelMenu(p),
       { label: t('Split View'), action: () => dispatchEvent(new CustomEvent('split')), hint: 'Ctrl+Shift+D' },
       { label: t('Open in New Window'), disabled: sealed, action: () => openCompanion(pageID) },
+      { label: es('Escribir en otra ventana', 'Write in Another Window'), disabled: sealed || !!current().pdf, action: () => writingWindow(pageID) },
+      '-',
+      { label: t('Read Only'), checked: readOnly, action: () => { readOnly = !readOnly; mode.arrange = false; mode.draw = !readOnly; mode.locked = readOnly; build(); } },
+      { label: t('Page Tools'), items: [
+        { label: t('Go to Page'), action: () => goToPage(pageID) },
+        { label: t('Comments'), action: () => commentList(pageID) },
+        { label: t('Select All Handwriting'), disabled: sealed || !!p.pdf, action: async () => { if (!writing) { writing = true; await build(); } surface?.selectAll(); } },
+        { label: t('New Page from a Picture…'), disabled: sealed, action: () => fromPicture(p) },
+        { label: t('Clear Page…'), disabled: sealed || !!p.pdf, action: () => clearPage() },
+        { label: t('Remove All Tape on This Page'), disabled: !M.elementsOf(store.lib, pageID).some(e => e.kind === 'tape' && !e.isLocked),
+          action: () => { for (const e of M.elementsOf(store.lib, pageID)) if (e.kind === 'tape' && !e.isLocked) update('elements', e.id, r => { r.stamp.isDeleted = true; }); } },
+      ] },
       '-',
       { label: t('Delete Page'), danger: true, action: () => { M.deletePage(store.lib, pageID, device()); changed(); back(); } },
     ];
@@ -398,14 +461,48 @@ export function pageEditor(pageID, back) {
     if (!(e.ctrlKey || e.metaKey)) return;
     if (e.key === '1') setMode(false);
     else if (e.key === '2') setMode(true);
+    else if (e.key.toLowerCase() === 'e' && !e.shiftKey) [...root.querySelectorAll('.toolbar button')].find(b => b.textContent.includes('⇪'))?.click();
+    else if (e.shiftKey && e.key.toLowerCase() === 'a') tool.assistant(pageID);
+    else if (e.shiftKey && e.key.toLowerCase() === 'r') recorder.button.click();
     else if (writing && e.key === 'z') e.shiftKey ? surface?.redo() : surface?.undo();
     else if (writing && e.key === 'v') navigator.clipboard.read().then(async items => {
-      for (const item of items) { const type = item.types.find(x => x.startsWith('image/')); if (type) await addPicture(pageID, { name: 'pegada.png', data: await (await item.getType(type)).arrayBuffer() }, insertionPoint()); }
-    });
+      let pasted = false;
+      for (const item of items) { const type = item.types.find(x => x.startsWith('image/')); if (type) { pasted = true; await addPicture(pageID, { name: 'pegada.png', data: await (await item.getType(type)).arrayBuffer() }, insertionPoint()); } }
+      // Sin imagen en el portapapeles, se pega lo copiado con el lazo.
+      if (!pasted && store.clipping) surface?.paste?.();
+    }).catch(() => { if (store.clipping) surface?.paste?.(); });
     else return;
     e.preventDefault();
   });
   root.tabIndex = -1;
   build();
-  return { el: root, dispose: () => { dispose(); recorder.stop(); flush(); } };
+  // Los mismos atajos que en la Mac.
+  const shortcuts = e => {
+    if (!(e.ctrlKey || e.metaKey) || document.querySelector('dialog:modal') || !root.isConnected) return;
+    const key = e.key.toLowerCase(), run = action => { e.preventDefault(); action(); };
+    if (!e.shiftKey && key === 'e') run(() => root.querySelector('[data-action=export]')?.click());
+    else if (e.shiftKey && key === 'k') run(() => root.querySelector('[data-action=zoom-window]')?.click());
+    else if (e.shiftKey && key === 'a') run(() => tool.assistant(pageID));
+    else if (e.shiftKey && key === 'r') run(() => recorder.button.click());
+  };
+  addEventListener('keydown', shortcuts);
+  return { el: root, dispose: () => { document.querySelector('dialog.side')?.close(); removeEventListener('keydown', shortcuts); dispose(); recorder.stop(); flush(); } };
+}
+
+/** Las páginas de la sección, para saltar a una. */
+function goToPage(current) {
+  const pages = M.outline(store.lib, store.lib.pages[current].sectionID).map(x => x.page);
+  const dialog = sheet(t('Go to Page'), h('div', { class: 'jump' }, pages.map((p, i) => h('button', { class: p.id === current ? 'on' : '', onclick: () => { dialog.close(); dispatchEvent(new CustomEvent('open-page', { detail: p.id })); } }, `${i + 1}. ${p.title || t('Untitled')}`))));
+}
+/** Los comentarios de la página, que se pueden dar por resueltos. */
+function commentList(pageID) {
+  const list = h('div', { class: 'jump' });
+  let all = false;
+  const draw = () => {
+    const found = Object.values(store.lib.elements).filter(e => e.pageID === pageID && e.kind === 'comment' && !e.stamp.isDeleted && (all || !e.isResolved)).sort((a, b) => a.createdAt - b.createdAt);
+    list.replaceChildren(...found.map(c => h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: !!c.isResolved, onchange: () => { update('elements', c.id, r => { if (r.isResolved) delete r.isResolved; else r.isResolved = true; }); draw(); } }),
+      h('span', { style: c.isResolved ? 'text-decoration:line-through' : '' }, c.text || t('Empty comment')))));
+  };
+  draw();
+  sheet(t('Comments'), h('div', null, h('label', { class: 'row' }, h('input', { type: 'checkbox', onchange: e => { all = e.target.checked; draw(); } }), t('Show Resolved Comments')), list));
 }

@@ -2,13 +2,18 @@
 // y las API web. La interfaz y la lógica son las mismas de ../Windows/src.
 (() => {
 'use strict';
-const VERSION = '0.24.0 web';
+const VERSION = '0.25.0 web';
 const KINDS = ['drawing', 'pdf', 'm4a', 'img'];
 const isID = id => /^[0-9a-f]{8,64}$/.test(id);
 const snapshotName = name => /^jnotes[0-9]?-[\w-]+\.json$/.test(name);
 const clean = part => part.replace(/[\\/:*?"<>|\x00-\x1f]/g, '-').replace(/^\.+$/, '-');
 const english = !(navigator.language || 'es').startsWith('es');
 const say = (es, en) => english ? en : es;
+
+// Los archivos con los que se abre la app esperan hasta que la interfaz los pida.
+const launched = [];
+let takeLaunched;
+window.launchQueue?.setConsumer(({ files }) => { if (files?.length) { launched.push(...files); takeLaunched?.(); } });
 
 // ───── Almacén local ─────
 let opening;
@@ -68,7 +73,7 @@ async function writeIn(dir, name, data) {
 
 // Tras cerrar el navegador pide permiso otra vez y solo lo concede con un clic. Chrome y Edge ofrecen
 // recordarlo («Permitir en cada visita»): el aviso lo dice, porque así no vuelve a salir.
-let banner;
+let banner, askingToNotify = false;
 function askAccess() {
   if (banner || !document.body) return;
   banner = document.createElement('div');
@@ -251,6 +256,86 @@ window.jn = {
     let free = name;
     for (let i = 2; await taken(free); i++) free = `${name} ${i}`;
     return free;
+  },
+
+  /** Lo que se puede importar de una carpeta elegida, con la subcarpeta de la que viene cada archivo. */
+  async readFolder(path) {
+    const wanted = /\.(pdf|docx?|pptx?|xlsx?|rtf|md|markdown|txt|html?|csv|enex|json|goodnotes|png|jpe?g|gif|webp|bmp)$/i;
+    const files = [];
+    let size = 0;
+    const walk = async (dir, inside) => {
+      const entries = [];
+      for await (const entry of dir.values()) entries.push(entry);
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))) {
+        if (entry.name.startsWith('.') || files.length >= 2000 || size > 500e6) continue;
+        if (entry.kind === 'directory') { if (inside.length < 5) await walk(entry, [...inside, entry.name]); }
+        else if (wanted.test(entry.name)) {
+          const data = new Uint8Array(await (await entry.getFile()).arrayBuffer());
+          size += data.length;
+          files.push({ name: entry.name, folder: inside.join(' / '), data });
+        }
+      }
+    };
+    await walk(await folder(path), []);
+    return files;
+  },
+  // El navegador no programa avisos con la app cerrada: suenan mientras está abierta, y para eso
+  // hace falta su permiso, que solo se puede pedir tras un clic.
+  async setReminders(list) {
+    if (list.length && window.Notification?.permission === 'default' && !askingToNotify) {
+      askingToNotify = true;
+      addEventListener('click', () => Notification.requestPermission(), { once: true, capture: true });
+    }
+    return false;
+  },
+
+  // Instalada como app (Chrome y Edge), «Abrir con J Notes» entrega aquí los archivos.
+  async openedFiles() {
+    const handles = launched.splice(0);
+    return Promise.all(handles.map(async h => { const f = await h.getFile(); return { name: f.name, data: new Uint8Array(await f.arrayBuffer()) }; }));
+  },
+  onOpenFiles(fn) { takeLaunched = fn; },
+
+  /** Word, Excel y PowerPoint como páginas: el texto de cada hoja dibujado en un PDF.
+      `htmlToPDF` aquí solo abre el diálogo de imprimir y no devuelve ningún archivo. */
+  async textToPDF(notes) {
+    const { PDFDocument } = await import('./vendor/pdf-lib/dist/pdf-lib.esm.js');
+    const pdf = await PDFDocument.create(), canvas = new OffscreenCanvas(1190, 1684), g = canvas.getContext('2d');
+    const font = (size, weight = '') => { g.font = `${weight} ${size}px system-ui, sans-serif`; };
+    let y = 0;
+    const flush = async () => {
+      if (!y) return;
+      const image = await pdf.embedJpg(await (await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 })).arrayBuffer());
+      pdf.addPage([595, 842]).drawImage(image, { x: 0, y: 0, width: 595, height: 842 });
+      y = 0;
+    };
+    const line = async (text, height) => {
+      if (y + height > 1590) await flush();
+      if (!y) { const style = g.font; g.fillStyle = '#fff'; g.fillRect(0, 0, 1190, 1684); g.font = style; g.fillStyle = '#000'; y = 90; }
+      y += height;
+      g.fillText(text, 90, y);
+    };
+    for (const note of notes) {
+      await flush();
+      font(34, 'bold');
+      await line(note.title, 50);
+      font(24);
+      for (const paragraph of note.body.split('\n')) {
+        let text = '';
+        // Se parte por palabras; lo que no tiene espacios (chino, japonés) o no cabe, por letras.
+        for (const word of paragraph.split(/(\s+)/)) {
+          if (g.measureText(text + word).width <= 1010) { text += word; continue; }
+          if (text.trim()) { await line(text, 34); text = ''; }
+          for (const letter of word) {
+            if (g.measureText(text + letter).width > 1010) { await line(text, 34); text = ''; }
+            text += letter;
+          }
+        }
+        await line(text, 34);
+      }
+    }
+    await flush();
+    return pdf.save();
   },
 
   openFiles({ extensions, multiple = false } = {}) {

@@ -20,7 +20,7 @@ export function askUse(files, { pageID, section }) {
   const sealed = page ? refusesDocuments(pageID) : !!vaultOf(store.lib, { sectionID: section });
   const choices = [
     !page?.pdf && ['text', 'As Editable Text'],
-    files.every(f => extensionOf(f.name) === 'pdf') && !sealed && ['pages', 'As Pages to Write On'],
+    files.every(f => extensionOf(f.name) === 'pdf' || (jn.htmlToPDF && ['docx', 'xlsx', 'pptx', 'rtf'].includes(extensionOf(f.name)))) && !sealed && ['pages', 'As Pages to Write On'],
     ['attach', 'As an Attached File'],
     !sealed && !isWeb() && ['edit', 'Attach and Edit the Original'],
   ].filter(Boolean);
@@ -148,7 +148,7 @@ export const editOriginal = element => queued(async () => {
 
 async function open(path) {
   const failed = await jn.editOpen(path);
-  if (failed) toast(es(`Ningún programa de este equipo puede abrir ${path.split('/').pop()}.`, `No app on this PC can open ${path.split('/').pop()}.`));
+  if (failed) toast(es('Ningún programa de este equipo puede abrir %@.', 'No app on this PC can open %@.', path.split('/').pop()));
 }
 
 export async function editFirst(pageID) {

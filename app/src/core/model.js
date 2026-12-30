@@ -16,7 +16,7 @@ export function reconnect(lib, id, device) {
     if (!a || !b) continue;
     if (a.stamp.isDeleted || b.stamp.isDeleted) line.stamp.isDeleted = true;
     else {
-      const made = connectorShape(a, b);
+      const made = connectorShape(a, b, line);
       if (['x', 'y', 'width', 'height', 'shape'].every(k => line[k] === made[k])) continue;
       Object.assign(line, made);
     }
@@ -254,13 +254,18 @@ export function liveBlobs(lib) {
 
 export const fold = text => text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
 
+/** Todo lo que se puede leer de una página: texto, documentos, objetos, transcripciones y lista. */
+export function pageText(lib, page, documentText = () => '') {
+  const rest = ['marks', 'elements', 'recordings'].flatMap(t => all(lib[t]).filter(r => r.pageID === page.id && alive(r))
+    .map(r => r.inkText ?? r.text ?? (r.transcript ?? []).map(l => l.text).join(' ')));
+  return [page.title, page.body, page.inkText, documentText(page), ...rest, ...page.checklist.map(c => c.text)].filter(Boolean).join('\n');
+}
+
 export function search(lib, query, documentText = () => '') {
   const words = fold(query).split(/\s+/).filter(Boolean);
   if (!words.length) return [];
   return livePages(lib).filter(page => {
-    const rest = ['marks', 'elements', 'recordings'].flatMap(t => all(lib[t]).filter(r => r.pageID === page.id && alive(r))
-      .map(r => r.inkText ?? r.text ?? (r.transcript ?? []).map(l => l.text).join(' ')));
-    const text = fold([page.title, page.body, page.inkText, documentText(page), ...rest, ...page.checklist.map(c => c.text)].join('\n'));
+    const text = fold(pageText(lib, page, documentText));
     return words.every(w => text.includes(w));
   }).sort((a, b) => compare(b.stamp.updatedAt, a.stamp.updatedAt));
 }

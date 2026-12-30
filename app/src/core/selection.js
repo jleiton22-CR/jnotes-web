@@ -76,3 +76,14 @@ export function pasted(elements, page, by, { id, stamp, now }) {
     return copy;
   });
 }
+
+/** Los elegidos delante o detrás de todo lo demás de su página, en su orden: [id, {createdAt}] de lo que cambia. */
+export function stacked(chosen, page, front) {
+  const moving = chosen.filter(e => !e.ends).sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+  const ids = new Set(moving.map(e => e.id));
+  const others = page.filter(e => !ids.has(e.id)).map(e => e.createdAt);
+  if (!moving.length || !others.length) return [];
+  const edge = front ? Math.max(...others) : Math.min(...others);
+  if (moving.every(e => (front ? e.createdAt > edge : e.createdAt < edge))) return [];
+  return moving.map((e, i) => [e.id, { createdAt: edge + (front ? i + 1 : i - moving.length) * 0.001 }]);
+}

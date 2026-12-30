@@ -2,12 +2,13 @@
 import * as M from '../core/model.js';
 import * as R from '../core/richtext.js';
 import { isEncrypted, vaultOf } from '../core/vault.js';
-import { store, device, load, changed, update, subscribe, emit, sync, watchFolder, flush, saveSettings, PREFIX, outgoing } from './store.js';
+import { store, device, load, changed, update, subscribe, emit, sync, watchFolder, flush, saveSettings, PREFIX, outgoing, drawingFor } from './store.js';
 import { h, t, es, menu, sheet, ask, confirmBox, toast, loadLanguage, formatDate, labelName, blobURL, COLOR_LABELS } from './ui.js';
 import { requirePro, unlocked } from './pro.js';
 import { pageEditor, labelMenu, PAPERS } from './editor.js';
 import { pdfEditor, pdfText } from './pdfview.js';
 import { importFiles, htmlToText } from './importing.js';
+import { SHEETS } from '../core/connect.js';
 import { watchEdits } from './editing.js';
 import * as vaults from './vaults.js';
 import { splitPicker, splitView, canOpenElsewhere } from './split.js';
@@ -19,7 +20,14 @@ import { help, welcome } from './welcome.js';
 import { es as es9 } from './helptext.js';
 import { cloudButtons, folderName } from './cloud.js';
 import { COVERS, coverImage } from './designs.js';
-import { present, ollama } from './tools.js';
+import { takePhoto } from './camera.js';
+import { privacySection } from './privacy.js';
+import { importAssistant } from './importassistant.js';
+import { inkText, canRecognize } from './handwriting.js';
+import { businessCard, isEmptyCard, vcard } from '../core/card.js';
+import { attachFile } from './importing.js';
+import { inkThumb, addPicture } from './canvas.js';
+import { present, ollama, exportPDF, notePDF } from './tools.js';
 import { loadFonts } from './fonts.js';
 import { calendar } from './calendar.js';
 
@@ -32,10 +40,16 @@ const same = (a, b) => a.kind === b.kind && a.id === b.id;
 const hidden = notebook => !!notebook && ((notebook.isLocked && !store.unlocked.has(notebook.id)));
 const pageHidden = page => hidden(lib().notebooks[lib().sections[page.sectionID]?.notebookID]) || !!page.sealed;
 const visible = () => M.livePages(lib()).filter(p => !pageHidden(p));
+/** El filtro de la biblioteca, como en Apple; se recuerda en este equipo. */
+const FILTERS = [['all', 'All', () => true], ['handwriting', 'Handwriting', p => !!p.inkID], ['pdf', 'PDF', p => !!p.pdf], ['boards', 'Whiteboards', p => !!p.isBoard],
+  ['audio', 'With Audio', p => M.recordingsOf(lib(), p.id).length > 0], ['favorites', 'Favorites', p => !!p.isFavorite]];
+const filterNow = () => FILTERS.find(f => f[0] === localStorage.getItem('pageFilter')) ?? FILTERS[0];
+const passes = page => filterNow()[2](page);
 const notebookPages = id => M.liveSections(lib(), id).flatMap(s => M.outline(lib(), s.id).map(x => x.page)).filter(p => !pageHidden(p));
 const sortPages = list => {
   const by = store.settings.pageSort ?? 'modified';
-  return [...list].sort((a, b) => by === 'title' ? a.title.localeCompare(b.title, undefined, { numeric: true }) : by === 'created' ? b.createdAt - a.createdAt : b.stamp.updatedAt - a.stamp.updatedAt);
+  const kind = p => p.pdf ? 0 : p.isBoard ? 1 : 2;
+  return [...list].sort((a, b) => by === 'type' ? kind(a) - kind(b) || b.stamp.updatedAt - a.stamp.updatedAt : by === 'title' ? a.title.localeCompare(b.title, undefined, { numeric: true }) : by === 'created' ? b.createdAt - a.createdAt : b.stamp.updatedAt - a.stamp.updatedAt);
 };
 function smartMatches(folder, page) {
   return (!folder.tag || M.tagsOf(page).includes(folder.tag)) && (!folder.label || page.colorLabel === folder.label)
@@ -43,7 +57,7 @@ function smartMatches(folder, page) {
     && (!folder.days || page.stamp.updatedAt > M.now() - folder.days * 86400);
 }
 function placedPages() {
-  if (query) return M.search(lib(), query, p => store.pdfTexts?.get(p.pdf?.fileID) ?? '').filter(p => !pageHidden(p));
+  if (query) return M.search(lib(), query, documentText).filter(p => !pageHidden(p));
   switch (place.kind) {
     case 'favorites': return sortPages(visible().filter(p => p.isFavorite));
     case 'recent': return sortPages(visible()).slice(0, 60);
@@ -95,13 +109,48 @@ function newPage(more = {}) {
   if (section.sealed || lib().notebooks[section.notebookID]?.vault && isEncrypted(lib().notebooks[section.notebookID]) && !store.keys.has(section.notebookID)) return toast(es('Desbloquea la libreta primero.', 'Unlock it first.'));
   const page = { ...M.newPage(device(), sectionID), ...more };
   if (!page.paper && store.settings.defaultPaper) page.paper = store.settings.defaultPaper;
+  if (!page.isBoard && !page.tint && store.settings.defaultTint) page.tint = store.settings.defaultTint;
+  if (!page.isBoard && !page.sheet && store.settings.defaultSheet) page.sheet = store.settings.defaultSheet;
   if (place.kind === 'label') page.colorLabel = place.id;
   if (place.kind === 'favorites') page.isFavorite = true;
   lib().pages[page.id] = page;
   changed();
   openPage(page.id);
   requestAnimationFrame(() => $main.querySelector('input.title')?.focus());
+  return page.id;
 }
+/** Lo que está esperando: tarjetas por repasar, comentarios abiertos y tareas sin marcar, como la campana de Apple. */
+function notices() {
+  const comments = Object.values(lib().elements).filter(e => e.kind === 'comment' && !e.stamp.isDeleted && !e.isResolved);
+  const all = visible().sort((a, b) => a.title.localeCompare(b.title)).flatMap(page => [
+    ['🗂', 'Cards to review: %@', (page.cards ?? []).filter(c => c.due <= M.now()).length],
+    ['💬', 'Open comments: %@', comments.filter(e => e.pageID === page.id).length],
+    ['☑', 'Pending tasks: %@', page.checklist.filter(c => !c.isDone).length],
+  ].filter(x => x[2]).map(([icon, label, count]) => ({ page, icon, text: t(label, count) })));
+  const panel = sheet(t('Notifications'), all.length ? h('div', { class: 'lines' }, all.map(n => h('button', { class: 'row-button', onclick: () => { panel.close(); openPage(n.page.id); } },
+    h('span', null, `${n.icon} ${n.page.title || t('Untitled')}`), h('small', null, n.text)))) : h('p', { class: 'hint' }, t('Nothing is waiting')));
+}
+
+/** Una página con lo que dice la tarjeta, su foto y una ficha de contacto. */
+async function readCard(file) {
+  if (!file || !requirePro()) return;
+  const lines = await jn.readCardText(file.data);
+  if (!lines) return toast(es('Windows no pudo leer texto de la imagen. Comprueba que tu idioma tenga reconocimiento de texto.', 'Windows could not read text from the picture.'));
+  const card = businessCard(lines);
+  if (isEmptyCard(card)) return toast(t('No contact details could be read from this card.'));
+  const name = card.name || t('Business Card');
+  const id = newPage({ title: name, body: [card.role, card.company, ...card.phones, ...card.emails, ...card.websites, card.address].filter(Boolean).join('\n') });
+  if (!id) return;
+  await addPicture(id, file, { x: 40, y: 260 }, 420);
+  await attachFile(id, { name: `${name.replace(/[\\/:*?"<>|]/g, '-')}.vcf`, data: new TextEncoder().encode(vcard(card)) });
+  changed();
+  render();
+}
+const cardItems = () => (store.info.platform !== 'win32' ? [] : [
+  { label: t('Scan Business Card'), action: async () => readCard(await takePhoto()) },
+  { label: t('Read Business Card'), action: async () => readCard((await jn.openFiles({ title: t('Read Business Card'), extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }))[0]) },
+]);
+
 async function newNotebook() {
   const r = await ask(t('New Notebook'), [{ label: t('Name'), value: t('Notebook') }]);
   if (!r?.[0]) return;
@@ -111,6 +160,11 @@ async function newNotebook() {
   lib().sections[defaultSection(notebook.id)];
   go({ kind: 'notebook', id: notebook.id });
   changed();
+  const cover = COVERS.find(c => c[0] === store.settings.defaultCover)?.[0];
+  if (cover) {
+    const id = await jn.putBlob('img', await coverImage(cover, notebook.color));
+    update('notebooks', notebook.id, x => { x.cover = id; });
+  }
 }
 const day = d => formatDate(d, { day: 'numeric', month: 'long' });
 function templates() {
@@ -125,7 +179,19 @@ function templates() {
     ...(store.settings.templates ?? []),
   ];
 }
-const fromTemplate = x => newPage({ title: `${x.name} · ${day(new Date())}`, body: x.body ?? '', paper: x.paper, isBoard: x.isBoard, checklist: (x.checklist ?? []).map(text => ({ id: M.uuid(), text, isDone: false })) });
+/** Una plantilla propia trae también su escritura y sus objetos; los conectores unen las copias. */
+const fromTemplate = x => {
+  const id = newPage({ title: `${x.name} · ${day(new Date())}`, body: x.body ?? '', paper: x.paper, isBoard: x.isBoard, ...(x.sheet && { sheet: x.sheet }), ...(x.tint && { tint: x.tint }), ...(x.inkID && { inkID: x.inkID }), checklist: (x.checklist ?? []).map(text => ({ id: M.uuid(), text, isDone: false })) });
+  if (!id || !x.elements?.length) return;
+  const names = new Map(x.elements.map(e => [e.id, M.uuid()]));
+  for (const e of x.elements) {
+    const copy = { ...structuredClone(e), id: names.get(e.id), pageID: id, stamp: M.newStamp(device()) };
+    if (copy.ends) copy.ends = copy.ends.map(end => names.get(end) ?? end);
+    lib().elements[copy.id] = copy;
+  }
+  changed();
+  render();
+};
 
 async function importFile() {
   const files = await jn.openFiles({ title: t('Import File'), multiple: true });
@@ -134,6 +200,19 @@ async function importFile() {
   const first = await importFiles(files, section);
   if (first && files.length === 1) openPage(first.id); else render();
 }
+/** La página web tal como se ve, sin su código, convertida en PDF. */
+async function importWebPDF() {
+  const r = await ask(t('Import Web Page'), [{ label: 'https://' }], { ok: t('Import') });
+  if (!r?.[0]) return;
+  const url = /^https?:/i.test(r[0]) ? r[0] : 'https://' + r[0];
+  try {
+    const html = await jn.fetchPage(url), title = htmlToText(html).title || new URL(url).hostname;
+    const data = new Uint8Array(await jn.htmlToPDF(`<base href="${url.replace(/"/g, '%22')}">` + html));
+    const first = await importFiles([{ name: `${title.replace(/[\\/:*?"<>|]/g, '-').slice(0, 60)}.pdf`, data }], currentSection());
+    if (first) openPage(first.id); else render();
+  } catch { toast(es('No se pudo descargar la página.', 'Could not load the page.')); }
+}
+
 async function importWeb() {
   const r = await ask(t('Import Web Page'), [{ label: 'https://' }], { ok: t('Import') });
   if (!r?.[0]) return;
@@ -144,13 +223,28 @@ async function importWeb() {
 }
 
 // Navegar
-function go(next) { place = next; query = ''; open = null; beside = null; trail = []; render(); }
+function go(next) { marked = null; place = next; query = ''; open = null; beside = null; trail = []; render(); }
+/** Las últimas páginas abiertas, como las pestañas de Apple. */
+const openTabs = () => JSON.parse(localStorage.getItem('openTabs') ?? '[]');
+const keepTabs = ids => localStorage.setItem('openTabs', JSON.stringify(ids));
+function tabStrip() {
+  const pages = openTabs().map(id => lib().pages[id]).filter(p => p && !p.stamp.isDeleted && !pageHidden(p));
+  if (pages.length < 2) return null;
+  return h('div', { class: 'page-tabs' }, pages.map(p => h('span', { class: p.id === open ? 'on' : '' },
+    h('button', { onclick: () => openPage(p.id) }, p.title || t('Untitled')),
+    h('button', { title: t('Close'), onclick: () => {
+      keepTabs(openTabs().filter(id => id !== p.id));
+      if (p.id === open) open = pages.filter(x => x !== p).at(-1).id;
+      render();
+    } }, '✕'))));
+}
 async function openPage(id, { follow = false } = {}) {
   const page = lib().pages[id];
   if (!page || page.stamp.isDeleted || pageHidden(page)) return;
   if (follow && open && open !== id) trail.push(open); else if (!follow) trail = [];
   open = id;
   localStorage.setItem('lastPage', id);
+  if (!openTabs().includes(id)) keepTabs([...openTabs(), id].slice(-8));
   render();
 }
 addEventListener('open-page', e => openPage(e.detail, { follow: true }));
@@ -167,8 +261,8 @@ addEventListener('split', toggleSplit);
 
 let shown = [], layout = '';
 function renderEditor() {
-  const ids = [open, beside].filter(Boolean);
-  if (layout === ids.join()) return;
+  const ids = [open, beside].filter(Boolean), tabs = tabStrip();
+  if (layout === ids.join()) { $main.querySelector('.page-tabs')?.remove(); if (tabs) $main.prepend(tabs); return; }
   layout = ids.join();
   // Las páginas que siguen abiertas no se vuelven a crear.
   shown.filter(s => !ids.includes(s.id)).forEach(s => s.editor.dispose());
@@ -180,7 +274,7 @@ function renderEditor() {
   const [first, second] = shown.map(s => s.editor.el);
   first.style.flex = '';
   if (second) second.style.flex = '';
-  $main.replaceChildren(second ? splitView(first, second, { choose: chooseBeside, close: () => { beside = null; render(); } }) : h('div', { class: 'editors' }, first));
+  $main.replaceChildren(...[tabs].filter(Boolean), second ? splitView(first, second, { choose: chooseBeside, close: () => { beside = null; render(); } }) : h('div', { class: 'editors' }, first));
 }
 
 function render() {
@@ -219,13 +313,15 @@ const newItems = () => [
     { label: t('Quick Note'), hint: 'Ctrl+N', action: () => newPage() },
     { label: t('From a Template'), items: [...templates().map(x => ({ label: x.name, action: () => fromTemplate(x) })),
       ...(store.settings.papers ?? []).map(x => ({ label: x.name, action: async () => { const page = await pageFromPaper(x, currentSection()); if (page) openPage(page.id); } })),
-      { label: es('Añadir plantilla de papel…', 'Add paper template…'), action: addPaperTemplate }] },
+      { label: es('Añadir plantilla de papel…', 'Add paper template…'), action: addPaperTemplate },
+      ...((store.settings.templates ?? []).length ? [{ label: t('Delete Template'), items: store.settings.templates.map((x, i) => ({ label: x.name, danger: true, action: () => saveSettings({ templates: store.settings.templates.filter((_, k) => k !== i) }) })) }] : [])] },
     { label: t('Planner'), action: planner },
     { label: es('Planificador anual (PDF)', 'Year planner'), action: annual },
     { label: t('Study Timer'), action: studyTimer },
     { label: t('New Folder'), action: newFolder },
     '-',
-    { label: t('Import Notes'), action: importFile },
+    { label: t('Import Notes'), action: () => importAssistant({ chooseFiles: importFile, fromWeb: importWeb, done: page => { if (page) openPage(page.id); else render(); } }) },
+    ...cardItems(),
 ];
 
 /** Un clic ofrece todo; dos empiezan una nota rápida, como en Goodnotes. */
@@ -281,7 +377,7 @@ function drawSidebar() {
       row({ kind: 'documents' }, '▦', t('Documents'), '#3b82f6'), row({ kind: 'recent' }, '🕘', t('Recent')), row({ kind: 'favorites' }, '★', t('Favorites'), '#ffcc00'),
       row({ kind: 'marked' }, '☑', t('Marked Lines'), '#34c759'), row({ kind: 'boards' }, '〰', t('Whiteboards'), '#5856d6'), row({ kind: 'trash' }, '🗑', t('Recently Deleted'), '#8e8e93')),
     labels.length ? group('labels', t('Color Labels'), labels.map(k => row({ kind: 'label', id: k }, '●', labelName(k), COLOR_LABELS[k]))) : '',
-    group('organize', t('Organize'), [['✨', t('Ask My Notes'), askNotes], ['📅', t('Task Calendar'), () => calendar({ open: openPage, visible: p => !pageHidden(p), dated: datedTasks, inbox, newPage: addPageTo })], ['📄', t('Report'), report], ['⧉', t('Repeated'), repeated]]
+    group('organize', t('Organize'), [['✨', t('Ask My Notes'), () => askNotes()], ['📅', t('Task Calendar'), () => calendar({ open: openPage, visible: p => !pageHidden(p), dated: datedTasks, inbox, newPage: addPageTo })], ['📄', t('Report'), report], ['⧉', t('Repeated'), repeated]]
       .map(([icon, label, action]) => h('button', { class: 'nav', onclick: action }, h('i', null, icon), h('span', null, label)))),
     group('smart', t('Smart Folders'), (store.settings.smartFolders ?? []).map(f => row({ kind: 'smart', id: f.id }, '⚙', f.name, '#af52de', () => [{ label: t('Delete'), danger: true, action: () => { saveSettings({ smartFolders: store.settings.smartFolders.filter(x => x.id !== f.id) }); go({ kind: 'recent' }); } }])),
       h('button', { class: 'nav', onclick: newSmartFolder }, h('i', null, '+'), h('span', null, t('New Smart Folder')))),
@@ -299,9 +395,11 @@ function notebookRows(notebook) {
   const sections = hidden(notebook) ? [] : M.liveSections(lib(), notebook.id);
   const groups = [...new Set(sections.map(s => s.group).filter(Boolean))].sort();
   const expanded = (place.kind === 'notebook' && place.id === notebook.id) || (place.kind === 'section' && lib().sections[place.id]?.notebookID === notebook.id);
-  const sectionRow = s => row({ kind: 'section', id: s.id }, s.vault?.isOff !== true && s.vault ? (store.keys.has(s.id) ? '🔓' : '🔒') : '▌', s.title || t('Section'), s.color ? '#' + s.color : null, () => sectionMenu(s), ' sub');
-  return [row({ kind: 'notebook', id: notebook.id }, locked ? '🔒' : isEncrypted(notebook) ? '🔓' : '📓', notebook.title, notebook.color ? '#' + notebook.color : null, () => notebookMenu(notebook)),
-    expanded ? [sections.filter(s => !s.group).map(sectionRow), groups.map(g => [h('small', { class: 'group-name' }, g), sections.filter(s => s.group === g).map(sectionRow)])] : []];
+  const sectionRow = s => sortable(row({ kind: 'section', id: s.id }, s.vault?.isOff !== true && s.vault ? (store.keys.has(s.id) ? '🔓' : '🔒') : '▌', s.title || t('Section'), s.color ? '#' + s.color : null, () => sectionMenu(s), ' sub'), 'sections', s, sections);
+  return [sortable(row({ kind: 'notebook', id: notebook.id }, locked ? '🔒' : isEncrypted(notebook) ? '🔓' : '📓', notebook.title, notebook.color ? '#' + notebook.color : null, () => notebookMenu(notebook)), 'notebooks', notebook, M.liveNotebooks(lib())),
+    expanded ? [sections.filter(s => !s.group).map(sectionRow), groups.map(g => [h('small', { class: 'group-name', oncontextmenu: e => menu(e, [
+      { label: t('Rename'), action: async () => { const r = await ask(t('Rename'), [{ label: t('Group Name'), value: g }]); if (r?.[0]?.trim()) { sections.filter(s => s.group === g).forEach(s => update('sections', s.id, x => { x.group = r[0].trim(); })); } } },
+      { label: t('Ungroup'), action: () => sections.filter(s => s.group === g).forEach(s => update('sections', s.id, x => { delete x.group; })) }]) }, g), sections.filter(s => s.group === g).map(sectionRow)])] : []];
 }
 
 /** Sube o baja una libreta o sección cambiando su orden. */
@@ -312,6 +410,23 @@ function step(table, record, siblings, by) {
   const list = [...siblings];
   [list[i], list[j]] = [list[j], list[i]];
   list.forEach((x, n) => { if ((x.order ?? x.createdAt) !== keys[n]) update(table, x.id, r => { r.order = keys[n]; }); });
+}
+/** Arrastrar una libreta o sección sobre otra la deja en su lugar. */
+function sortable(element, table, record, siblings) {
+  const type = `text/${table}`;
+  element.draggable = true;
+  element.addEventListener('dragstart', e => e.dataTransfer.setData(type, record.id));
+  element.addEventListener('dragover', e => { if (e.dataTransfer.types.includes(type)) e.preventDefault(); });
+  element.addEventListener('drop', e => {
+    const id = e.dataTransfer.getData(type), list = [...siblings];
+    const from = list.findIndex(x => x.id === id), to = list.findIndex(x => x.id === record.id);
+    if (from < 0 || to < 0 || from === to) return;
+    e.preventDefault(); e.stopPropagation();
+    const keys = list.map(x => x.order ?? x.createdAt);
+    list.splice(to, 0, ...list.splice(from, 1));
+    list.forEach((x, n) => { if ((x.order ?? x.createdAt) !== keys[n]) update(table, x.id, r => { r.order = keys[n]; }); });
+  });
+  return element;
 }
 const rename = async (table, record) => { const r = await ask(t('Rename'), [{ value: record.title }]); if (r?.[0]) update(table, record.id, x => { x.title = r[0]; }); };
 
@@ -377,11 +492,28 @@ function pageMenu(p) {
 // Contenido
 const lockBadge = () => h('span', { class: 'lock-badge', title: es('Protegida', 'Locked') }, '🔒');
 
+/** Las notas marcadas para hacerles algo a la vez; null fuera del modo de selección. */
+let marked = null;
+function markedBar() {
+  if (!marked) return '';
+  const pages = [...marked].map(id => lib().pages[id]).filter(p => p && !p.stamp.isDeleted);
+  const each = change => { for (const p of pages) change(p); changed(); marked = null; refreshContent(); };
+  const sections = M.liveNotebooks(lib()).filter(n => !isEncrypted(n) && !hidden(n)).flatMap(n => M.liveSections(lib(), n.id).filter(s => !isEncrypted(s)).map(s => [n, s]));
+  return h('div', { class: 'marked-bar' },
+    h('b', null, String(pages.length)),
+    h('button', { disabled: !pages.length, onclick: () => each(p => update('pages', p.id, x => { x.isFavorite = true; })) }, '★ ' + t('Favorite')),
+    h('button', { disabled: !pages.length, onclick: e => menu(e, [...Object.keys(COLOR_LABELS).map(k => ({ label: labelName(k), action: () => each(p => update('pages', p.id, x => { x.colorLabel = k; })) })), { label: t('No Label'), action: () => each(p => update('pages', p.id, x => { delete x.colorLabel; })) }]) }, t('Color Label')),
+    h('button', { disabled: !pages.length || pages.some(p => vaultOf(lib(), p)), onclick: e => menu(e, sections.map(([n, s]) => ({ label: `${n.title} › ${s.title}`, action: () => each(p => { if (p.sectionID !== s.id) M.movePage(lib(), p.id, s.id, device()); }) }))) }, t('Move to Section')),
+    h('button', { class: 'danger', disabled: !pages.length, onclick: () => each(p => M.deletePage(lib(), p.id, device())) }, t('Delete')),
+    h('button', { onclick: () => { marked = null; refreshContent(); } }, t('Done')));
+}
+
 function card(page, depth = 0) {
   const preview = store.settings.showPreview !== false ? R.plain(page.body || page.inkText).slice(0, 220) : '';
   const size = store.settings.cardSize ?? 170;
-  return h('div', { class: 'card', tabindex: 0, draggable: true, style: depth ? `margin-left:${depth * 14}px` : '',
-    onclick: () => (page.stamp.isDeleted ? menu({ preventDefault() {}, stopPropagation() {}, clientX: innerWidth / 2, clientY: innerHeight / 2 }, pageMenu(page)) : openPage(page.id)),
+  return h('div', { class: 'card' + (marked?.has(page.id) ? ' marked' : ''), tabindex: 0, draggable: true, style: depth ? `margin-left:${depth * 14}px` : '',
+    // En modo selección, o con Ctrl, se marca en vez de abrir.
+    onclick: e => (!page.stamp.isDeleted && (marked || e.ctrlKey || e.metaKey) ? ((marked ??= new Set()), marked.has(page.id) ? marked.delete(page.id) : marked.add(page.id), refreshContent()) : page.stamp.isDeleted ? menu({ preventDefault() {}, stopPropagation() {}, clientX: innerWidth / 2, clientY: innerHeight / 2 }, pageMenu(page)) : openPage(page.id)),
     onkeydown: e => { if (e.key === 'Enter') openPage(page.id); },
     oncontextmenu: e => menu(e, pageMenu(page)),
     ondragstart: e => e.dataTransfer.setData('text/page', page.id),
@@ -394,7 +526,7 @@ function card(page, depth = 0) {
       update('pages', id, x => { x.order = ((before ? before.order ?? before.createdAt : (page.order ?? page.createdAt) - 2) + (page.order ?? page.createdAt)) / 2; if (page.parentPageID) x.parentPageID = page.parentPageID; else delete x.parentPageID; });
     },
   },
-  h('div', { class: 'sheet-preview', style: `height:${size * 1.1}px` }, page.sealed || isEncrypted(lib().sections[page.sectionID]) ? lockBadge() : '', page.pdf ? h('b', { class: 'badge' }, 'PDF') : page.isBoard ? h('b', { class: 'badge' }, '〰') : '', preview || (page.inkID ? '✎' : page.checklist.map(c => (c.isDone ? '☑ ' : '☐ ') + c.text).join('\n'))),
+  h('div', { class: 'sheet-preview', style: `height:${size * 1.1}px` }, page.sealed || isEncrypted(lib().sections[page.sectionID]) ? lockBadge() : '', page.pdf ? h('b', { class: 'badge' }, 'PDF') : page.isBoard ? h('b', { class: 'badge' }, '〰') : '', preview || (page.inkID ? (store.settings.showPreview !== false ? inkThumb(page) : '✎') : page.checklist.map(c => (c.isDone ? '☑ ' : '☐ ') + c.text).join('\n'))),
   h('strong', null, page.colorLabel ? h('i', { class: 'label-dot', style: 'background:' + COLOR_LABELS[page.colorLabel] }) : '', page.title || t('Untitled'), page.isFavorite ? h('em', null, ' ★') : ''),
   h('small', null, formatDate(M.toDate(page.stamp.updatedAt))));
 }
@@ -420,20 +552,21 @@ function body() {
     const sections = place.kind === 'section' ? [lib().sections[place.id]] : M.liveSections(lib(), notebook.id);
     return sections.map(s => {
       if (isEncrypted(s) && !store.keys.has(s.id)) return lockedView(s.title, () => vaults.unlock(s.id));
-      const rows = M.outline(lib(), s.id).filter(x => !x.page.sealed);
+      const rows = M.outline(lib(), s.id).filter(x => !x.page.sealed && passes(x.page));
       return [place.kind === 'notebook' && h('h3', null, s.title), h('div', { class: 'grid' }, rows.map(x => card(x.page, x.depth)), h('button', { class: 'card add-card', onclick: () => { place = { kind: 'section', id: s.id }; newPage(); } }, '+ ' + t('Add Page')))];
     });
   }
   if (!query && place.kind === 'documents') {
-    const recent = sortPages(visible()).slice(0, 24);
+    const recent = sortPages(visible().filter(passes)).slice(0, 24);
     if (!M.liveNotebooks(lib()).length) return h('div', { class: 'empty-state' }, h('h3', null, t('No pages yet')), h('div', { class: 'row-buttons' }, h('button', { class: 'primary', onclick: () => newPage() }, t('Start Writing')), h('button', { onclick: importFile }, t('Import a File')), h('button', { onclick: settings }, es('Sincronizar con mi iPhone', 'Sync with my iPhone'))));
-    return [h('h3', null, t('Notebooks')), h('div', { class: 'grid' }, M.liveNotebooks(lib()).map(notebookCard)), h('h3', null, t('Recent')), h('div', { class: 'grid' }, recent.map(p => card(p)))];
+    const bar = h('input', { class: 'ask-bar', placeholder: '✨ ' + t('Ask My Notes'), onkeydown: e => { if (e.key === 'Enter' && e.target.value.trim()) { askNotes(e.target.value.trim()); e.target.value = ''; } } });
+    return [bar, h('h3', null, t('Notebooks')), h('div', { class: 'grid' }, M.liveNotebooks(lib()).map(notebookCard)), h('h3', null, t('Recent')), h('div', { class: 'grid' }, recent.map(p => card(p)))];
   }
   if (!query && place.kind === 'marked') {
     const lines = M.markedLines(lib()).filter(x => !pageHidden(x.page));
     return lines.length ? h('div', { class: 'lines' }, lines.map(x => h('button', { class: 'row-button', onclick: () => openPage(x.page.id) }, h('span', null, x.line), h('small', null, x.page.title || t('Untitled'))))) : h('div', { class: 'empty-state' }, t('Nothing here yet'));
   }
-  const pages = placedPages();
+  const pages = placedPages().filter(p => place.kind === 'trash' || passes(p));
   return pages.length ? h('div', { class: 'grid' }, pages.map(p => card(p))) : h('div', { class: 'empty-state' }, t('Nothing here yet'));
 }
 
@@ -451,14 +584,17 @@ function placeTitle() {
 let search_, holder, heading;
 function drawContent() {
   if (!holder || !$main.contains(holder)) {
-    search_ = h('input', { type: 'search', class: 'search', placeholder: t('Search'), value: query, oninput: e => { query = e.target.value; refreshContent(); } });
+    search_ = h('input', { type: 'search', class: 'search', placeholder: t('Search'), value: query, oninput: e => { query = e.target.value; readImages().then(readHandwriting).then(refreshContent); refreshContent(); } });
     holder = h('div', { class: 'content' });
     heading = h('h2');
     $main.replaceChildren(h('header', { class: 'toolbar' }, heading, h('span', { class: 'grow' }),
       h('button', { onclick: () => newPage() }, h('span', { class: 'ico quick' }), t('Quick Note')),
       h('button', { onclick: importFile }, h('span', { class: 'ico import' }), t('Import File')),
       h('button', { class: 'primary new', onclick: newClick }, '+ ' + t('New')),
-      h('button', { onclick: e => menu(e, [['Modified', 'modified'], ['Created', 'created'], ['Title', 'title']].map(([l, v]) => ({ label: t(l), checked: (store.settings.pageSort ?? 'modified') === v, action: () => { saveSettings({ pageSort: v }); refreshContent(); } }))) }, h('span', { class: 'ico sort' }), t('Sort')),
+      h('button', { onclick: () => { marked = marked ? null : new Set(); refreshContent(); } }, '☑ ' + t('Select')),
+      h('button', { title: t('Notifications'), onclick: notices }, '🔔'),
+      h('button', { class: 'filter-button', onclick: e => menu(e, FILTERS.map(([id, label]) => ({ label: t(label), checked: filterNow()[0] === id, action: () => { localStorage.setItem('pageFilter', id); e.target.classList.toggle('on', id !== 'all'); refreshContent(); } }))) }, '⧩ ' + t('Filter')),
+      h('button', { onclick: e => menu(e, [['Modified', 'modified'], ['Created', 'created'], ['Title', 'title'], ['Type', 'type']].map(([l, v]) => ({ label: t(l), checked: (store.settings.pageSort ?? 'modified') === v, action: () => { saveSettings({ pageSort: v }); refreshContent(); } }))) }, h('span', { class: 'ico sort' }), t('Sort')),
       search_, themeSwitch()), holder);
   }
   refreshContent();
@@ -469,29 +605,69 @@ function refreshContent() {
   heading.textContent = placeTitle();
   if (document.activeElement !== search_) search_.value = query;
   const scroll = holder.scrollTop;
-  holder.replaceChildren(h('div', null, place.kind === 'trash' && !query && M.deletedPages(lib()).length ? h('button', { class: 'danger', onclick: async () => { if (await confirmBox(t('Empty Trash'), es('Las páginas se borrarán para siempre en todos tus dispositivos.', 'Pages will be erased on all your devices.'), t('Empty Trash'))) { M.emptyTrash(lib(), device()); changed(); } } }, t('Empty Trash')) : ''), ...[body()].flat(2).filter(Boolean));
+  holder.replaceChildren(h('div', null, place.kind === 'trash' && !query && M.deletedPages(lib()).length ? h('button', { class: 'danger', onclick: async () => { if (await confirmBox(t('Empty Trash'), es('Las páginas se borrarán para siempre en todos tus dispositivos.', 'Pages will be erased on all your devices.'), t('Empty Trash'))) { M.emptyTrash(lib(), device()); changed(); } } }, t('Empty Trash')) : ''), markedBar(), ...[body()].flat(2).filter(Boolean));
   holder.scrollTop = scroll;
 }
 
 // Texto de los PDF, para buscar dentro
 store.pdfTexts = new Map();
-let indexing = false;
-async function indexPDFs() {
-  if (indexing) return;
-  indexing = true;
+// Windows lee el texto de las fotos para que la búsqueda las encuentre; lo leído se queda en este equipo.
+const imageTexts = new Map(Object.entries(JSON.parse(localStorage.getItem('imageTexts') ?? '{}')));
+const documentText = p => [store.pdfTexts.get(p.pdf?.fileID), inkTexts.get(p.inkID), ...M.elementsOf(lib(), p.id).filter(e => e.kind === 'image').map(e => imageTexts.get(e.fileID))].filter(Boolean).join('\n');
+const inkTexts = new Map(Object.entries(JSON.parse(localStorage.getItem('inkTexts') ?? '{}')));
+let readingInk = false;
+async function readHandwriting() {
+  if (readingInk || !canRecognize()) return;
+  readingInk = true;
+  try {
+    // Solo se conserva lo de páginas que hoy se pueden leer.
+    const shown = new Set(M.livePages(lib()).filter(p => !pageHidden(p) && !vaultOf(store.lib, p)).map(p => p.inkID));
+    for (const id of inkTexts.keys()) if (!shown.has(id)) inkTexts.delete(id);
+    for (const page of M.livePages(lib()).filter(p => p.inkID && !inkTexts.has(p.inkID) && !pageHidden(p) && !vaultOf(store.lib, p))) {
+      const drawing = await drawingFor(page.inkID);
+      if (!drawing) continue;
+      const text = await inkText(drawing.strokes, true);
+      if (text === null) break;
+      inkTexts.set(page.inkID, text);
+      localStorage.setItem('inkTexts', JSON.stringify(Object.fromEntries(inkTexts)));
+    }
+  } finally { readingInk = false; }
+}
+let readingImages = false;
+async function readImages() {
+  if (readingImages || store.info.platform !== 'win32' || !jn.readCardText) return;
+  readingImages = true;
+  try {
+    const pending = [...new Set(M.livePages(lib()).filter(p => !pageHidden(p) && !vaultOf(store.lib, p))
+      .flatMap(p => M.elementsOf(lib(), p.id).filter(e => e.kind === 'image' && e.fileID && !e.url).map(e => e.fileID)))].filter(id => !imageTexts.has(id));
+    for (const id of pending) {
+      const data = await jn.readBlob('img', id);
+      if (!data) continue;
+      const lines = await jn.readCardText(data);
+      // Sin idioma de reconocimiento no se sigue intentando.
+      if (!lines) break;
+      imageTexts.set(id, lines.join(' '));
+      localStorage.setItem('imageTexts', JSON.stringify(Object.fromEntries(imageTexts)));
+    }
+  } finally { readingImages = false; }
+}
+let indexing = null;
+const indexPDFs = () => (indexing ??= index().finally(() => { indexing = null; }));
+async function index() {
   for (const page of M.livePages(lib())) {
     const id = page.pdf?.fileID;
     if (!id || store.pdfTexts.has(id)) continue;
-    try { const data = await jn.readBlob('pdf', id); if (data) { store.pdfTexts.set(id, await pdfText(data)); refreshContent(); } } catch { store.pdfTexts.set(id, ''); }
+    try { const data = await jn.readBlob('pdf', id); if (data) { store.pdfTexts.set(id, await pdfText(data)); if (query) refreshContent(); } } catch { store.pdfTexts.set(id, ''); }
   }
-  indexing = false;
 }
 
 // Organizar
 async function newSmartFolder() {
-  const r = await ask(t('New Smart Folder'), [{ label: t('Name') }, { label: es('Texto que contiene', 'Containing text') }, { label: es('Tema sin #', 'Tag without #') }, { label: es('Modificadas en los últimos … días', 'Changed in the last … days'), type: 'number' }]);
+  const r = await ask(t('New Smart Folder'), [{ label: t('Name') }, { label: es('Texto que contiene', 'Containing text') }, { label: es('Tema sin #', 'Tag without #') }, { label: es('Modificadas en los últimos … días', 'Changed in the last … days'), type: 'number' },
+    { label: t('Color Label'), options: [['', t('Any color')], ...Object.keys(COLOR_LABELS).map(k => [k, labelName(k)])] },
+    { label: t('Favorites Only'), options: [['', t('All notes')], ['1', t('Favorites Only')]] }]);
   if (!r?.[0]) return;
-  const folder = { id: M.uuid(), name: r[0], text: r[1], tag: r[2].replace('#', '').toLowerCase(), days: +r[3] || 0 };
+  const folder = { id: M.uuid(), name: r[0], text: r[1], tag: r[2].replace('#', '').toLowerCase(), days: +r[3] || 0, label: r[4], favorite: !!r[5] };
   saveSettings({ smartFolders: [...(store.settings.smartFolders ?? []), folder] });
   go({ kind: 'smart', id: folder.id });
 }
@@ -501,16 +677,28 @@ export const datedTasks = () => visible().flatMap(page => [...page.body.split('\
 })).sort((a, b) => a.date - b.date);
 function report() {
   if (!requirePro()) return;
-  const pages = visible(), week = M.now() - 7 * 86400;
-  const tasks = pages.flatMap(p => p.checklist);
-  const text = [`${t('Report')} · ${formatDate(new Date(), { dateStyle: 'long' })}`, '', `${es('Páginas', 'Pages')}: ${pages.length}`, `${es('Cambiadas esta semana', 'Changed this week')}: ${pages.filter(p => p.stamp.updatedAt > week).length}`,
-    `${t('Tasks')}: ${tasks.filter(c => c.isDone).length}/${tasks.length}`, '', ...sortPages(pages.filter(p => p.stamp.updatedAt > week)).map(p => '- ' + (p.title || t('Untitled')))].join('\n');
-  const summary = h('div', { class: 'answer-box' });
-  sheet(t('Report'), [h('pre', null, text), summary], { wide: true, buttons: close => [h('button', { onclick: async () => {
+  const notebooks = M.liveNotebooks(lib()).filter(n => !isEncrypted(n) && !hidden(n));
+  let days = 7, only = '';
+  const body = h('pre'), summary = h('div', { class: 'answer-box' });
+  let changedPages = [], text = '';
+  const draw = () => {
+    const pages = visible().filter(p => !only || lib().sections[p.sectionID]?.notebookID === only);
+    changedPages = sortPages(pages.filter(p => p.stamp.updatedAt > M.now() - days * 86400));
+    const tasks = pages.flatMap(p => p.checklist);
+    text = [`${t('Report')} · ${formatDate(new Date(), { dateStyle: 'long' })}`, '', `${es('Páginas', 'Pages')}: ${pages.length}`, `${es('Cambiadas en el periodo', 'Changed in the period')}: ${changedPages.length}`,
+      `${t('Tasks')}: ${tasks.filter(c => c.isDone).length}/${tasks.length}`, '', ...changedPages.map(p => '- ' + (p.title || t('Untitled')))].join('\n');
+    body.textContent = text;
+    summary.textContent = '';
+  };
+  const choice = (options, set) => h('select', { onchange: e => { set(e.target.value); draw(); } }, options.map(([value, label]) => h('option', { value }, label)));
+  draw();
+  sheet(t('Report'), [h('div', { class: 'row-buttons' },
+    choice([['7', t('Last 7 Days')], ['30', t('Last 30 Days')], ['365', t('Last Year')]], v => { days = +v; }),
+    choice([['', t('Any')], ...notebooks.map(n => [n.id, n.title])], v => { only = v; })), body, summary], { wide: true, buttons: close => [h('button', { onclick: async () => {
     summary.textContent = '…';
-    try { summary.textContent = await ollama('Resume en pocas líneas, en el idioma de las notas:\n\n' + sortPages(pages.filter(p => p.stamp.updatedAt > week)).slice(0, 20).map(p => `## ${p.title}\n${R.plain(p.body).slice(0, 800)}`).join('\n\n')); }
+    try { summary.textContent = await ollama('Resume en pocas líneas, en el idioma de las notas:\n\n' + changedPages.slice(0, 20).map(p => `## ${p.title}\n${R.plain(p.body).slice(0, 800)}`).join('\n\n')); }
     catch { summary.textContent = es('Hace falta Ollama para resumir.', 'Ollama is needed.'); }
-  } }, t('Summarize with AI')),h('button', { onclick: () => { close(); newPage({ title: t('Report'), body: text }); } }, es('Guardar como nota', 'Save as note'))] });
+  } }, t('Summarize with AI')), h('button', { onclick: () => { close(); newPage({ title: t('Report'), body: text }); } }, es('Guardar como nota', 'Save as note'))] });
 }
 function repeated() {
   const groups = new Map();
@@ -549,22 +737,37 @@ function repeated() {
     const [, ...rest] = [...g].sort((a, b) => b.stamp.updatedAt - a.stamp.updatedAt);
     for (const p of rest) if (lib().pages[p.id] && !lib().pages[p.id].stamp.isDeleted) M.deletePage(lib(), p.id, device());
     changed(); s.close();
-  } }, es('Conservar solo la más reciente', 'Keep only the newest')), g.map(p => h('button', { class: 'row-button', onclick: () => { s.close(); openPage(p.id); } }, h('span', null, p.title || t('Untitled')), h('small', null, formatDate(M.toDate(p.stamp.updatedAt)))))))] : h('p', null, t('Nothing here yet')), { wide: true });
+  } }, es('Conservar solo la más reciente', 'Keep only the newest')), g.slice(1).every(p => canCombine(lib(), p.id, g[0].id)) ? h('button', { onclick: async () => {
+    const [first, ...rest] = [...g].sort((a, b) => a.createdAt - b.createdAt);
+    if (!await confirmBox(t('Merge these pages?'), t('The newer page is added under the older one and moves to Recently Deleted.'), t('Merge'))) return;
+    for (const p of rest) if (lib().pages[p.id] && !lib().pages[p.id].stamp.isDeleted) await combinePages(p.id, first.id);
+    s.close(); repeated();
+  } }, t('Merge')) : null, g.map(p => h('button', { class: 'row-button', onclick: () => { s.close(); openPage(p.id); } }, h('span', null, p.title || t('Untitled')), h('small', null, formatDate(M.toDate(p.stamp.updatedAt)))))))] : h('p', null, t('Nothing here yet')), { wide: true });
 }
-function askNotes() {
+/** El trozo alrededor de la primera palabra buscada. */
+const excerpt = (text, words, size) => {
+  const plain = R.plain(text), folded = M.fold(plain), found = words.map(w => folded.indexOf(w)).filter(i => i >= 0);
+  const from = found.length ? Math.max(0, Math.min(...found) - size / 4) : 0;
+  return plain.slice(from, from + size);
+};
+function askNotes(question = '') {
   if (!requirePro()) return;
   const out = h('div', { class: 'answer-box' }), found = h('div');
-  const input = h('input', { placeholder: t('Ask'), onkeydown: async e => {
+  const input = h('input', { placeholder: t('Ask'), value: question, onkeydown: async e => {
     if (e.key !== 'Enter') return;
     const words = M.fold(e.target.value).split(/\W+/).filter(w => w.length > 3);
-    const ranked = visible().map(p => ({ p, score: words.reduce((n, w) => n + M.fold(p.title + ' ' + p.body + ' ' + p.inkText).split(w).length - 1, 0) })).filter(x => x.score).sort((a, b) => b.score - a.score).slice(0, 5);
-    found.replaceChildren(...ranked.map(x => h('button', { class: 'row-button', onclick: () => { s.close(); openPage(x.p.id); } }, h('span', null, x.p.title || t('Untitled')), h('small', null, R.plain(x.p.body).slice(0, 100)))));
+    await indexPDFs();
+    await readImages();
+    await readHandwriting();
+    const ranked = visible().map(p => { const text = M.pageText(lib(), p, documentText); return { p, text, score: words.reduce((n, w) => n + M.fold(text).split(w).length - 1, 0) }; }).filter(x => x.score).sort((a, b) => b.score - a.score).slice(0, 5);
+    found.replaceChildren(...ranked.map(x => h('button', { class: 'row-button', onclick: () => { s.close(); openPage(x.p.id); } }, h('span', null, x.p.title || t('Untitled')), h('small', null, excerpt(x.text, words, 100)))));
     out.textContent = ranked.length ? '…' : t('Nothing here yet');
     if (!ranked.length) return;
-    try { out.textContent = await ollama(`Contesta usando solo estas notas y cita sus títulos.\nPregunta: ${e.target.value}\n\n${ranked.map(x => `## ${x.p.title}\n${R.plain(x.p.body).slice(0, 3000)}`).join('\n\n')}`); }
+    try { out.textContent = await ollama(`Contesta usando solo estas notas y cita sus títulos.\nPregunta: ${e.target.value}\n\n${ranked.map(x => `## ${x.p.title}\n${excerpt(x.text, words, 3000)}`).join('\n\n')}`); }
     catch { out.textContent = es('Sin Ollama instalado se muestran solo los pasajes.', 'Without Ollama only passages are shown.'); }
   } });
   const s = sheet(t('Ask My Notes'), [input, out, found], { wide: true });
+  if (question) input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
 }
 async function planner() {
   const r = await ask(t('Planner'), [{ type: 'date', value: new Date().toISOString().slice(0, 10) }, { type: 'number', value: 7, label: es('Días', 'Days') }]);
@@ -642,7 +845,10 @@ function settings() {
     field(t('Writing Prediction'), h('input', { type: 'checkbox', checked: store.settings.writingPrediction ?? true, onchange: async e => { await saveSettings({ writingPrediction: e.target.checked }); applySpelling(); } })),
     h('p', { class: 'hint' }, t('Suggests words and how to finish the sentence while you type, and corrects spelling. The suggestions come from the device, in the languages it supports.'), ' ',
       es('El corrector es el de tu navegador y sigue sus ajustes.', 'Spell checking is your browser\'s and follows its settings.')),
+    field(t('Cover of New Notebooks'), select('defaultCover', [['', t('None')], ...COVERS.map(([id, spanish, english]) => [id, es(spanish, english)])], '')),
     field(es('Papel de las notas nuevas', 'Default paper'), select('defaultPaper', PAPERS.map(([v, l]) => [v, t(l)]), '')),
+    field(t('Paper Color'), select('defaultTint', [['', t('System')], ['white', t('White')], ['yellow', t('Yellow')], ['dark', t('Dark')]], '')),
+    field(t('Page Size'), select('defaultSheet', [['', es('Sin bordes', 'Endless')], ...Object.keys(SHEETS).flatMap(k => { const name = k.length < 3 ? k.toUpperCase() : k[0].toUpperCase() + k.slice(1); return [[k, name], [k + '-wide', name + es(' horizontal', ' landscape')]]; })], '')),
     field(t('White Paper in Dark Mode'), toggle('whitePaper', false)),
     field(es('Abrir la última página al iniciar', 'Open last page at start'), toggle('openLastPage', false)),
     field(t('Pencil Sensitivity'), h('select', { onchange: e => saveSettings({ penSensitivity: +e.target.value }) }, [[1.7, 'Light Touch'], [1, 'Standard'], [0.6, 'Firm Touch']].map(([v, l]) => h('option', { value: v, selected: (store.settings.penSensitivity ?? 1) === v }, t(l))))),
@@ -652,7 +858,9 @@ function settings() {
     field(t('Text Size'), select('textSize', [['', t('As the System')], ['large', t('Large')], ['larger', t('Larger')], ['largest', t('Largest')]], '', applyAppearance)),
     ...[['boldText', 'Bold Text'], ['moreContrast', 'Increase Contrast'], ['largerControls', 'Larger Buttons'], ['lessMotion', 'Reduce Motion']].map(([key, label]) =>
       field(t(label), h('input', { type: 'checkbox', checked: !!store.settings[key], onchange: async e => { await saveSettings({ [key]: e.target.checked }); applyAppearance(); } }))),
-    field(es('Suavizar trazos', 'Steady strokes'), toggle('steadyStrokes', false)),
+    field(es('Suavizar trazos', 'Steady strokes'), h('select', { onchange: e => saveSettings({ steadyStrokes: e.target.value === 'high' ? 'high' : e.target.value === 'on' }) },
+      [['off', t('Off'), !store.settings.steadyStrokes], ['on', t('Normal'), store.settings.steadyStrokes === true], ['high', t('Strong'), store.settings.steadyStrokes === 'high']]
+        .map(([value, label, selected]) => h('option', { value, selected }, label)))),
     field(es('Guías al mover objetos', 'Alignment guides'), toggle('snapGuides', true)),
     field(es('Ajustar objetos a la cuadrícula', 'Snap objects to grid'), toggle('gridSnap', false)),
     field(es('Respuestas de matemáticas al teclear', 'Math Suggestions'), toggle('mathSuggestions', true)),
@@ -671,17 +879,43 @@ function settings() {
     Object.entries(COLOR_LABELS).map(([key, color]) => field(h('i', { class: 'label-dot', style: 'background:' + color }), h('input', { placeholder: labelName(key), value: store.settings.labelNames?.[key] ?? '', onchange: e => { saveSettings({ labelNames: { ...store.settings.labelNames, [key]: e.target.value } }); drawSidebar(); } }))),
     h('h3', null, t('Assistant')),
     field(es('Modelo de Ollama', 'Ollama model'), h('input', { value: store.settings.model ?? '', placeholder: es('el primero instalado', 'first installed'), onchange: e => saveSettings({ model: e.target.value.trim() }) })),
+    accountSection(),
     h('h3', null, t('Backup')),
     h('div', { class: 'row-buttons' }, h('button', { onclick: backup }, es('Crear copia…', 'Back up…')), h('button', { onclick: restore }, es('Restaurar copia…', 'Restore…')), h('button', { onclick: exportAll }, t('Export All Notes…'))),
     h('div', { class: 'row-buttons' }, store.settings.dailyBackup
       ? [h('span', { class: 'path' }, store.settings.dailyBackup), h('button', { onclick: async () => { await saveSettings({ dailyBackup: null }); draw(); } }, t('Stop Daily Backup'))]
       : h('button', { onclick: async () => { const folder = await jn.chooseFolder(t('Back Up Daily to…')); if (!folder) return; await saveSettings({ dailyBackup: folder, backedUp: null }); await daily(); draw(); } }, t('Back Up Daily to…'))),
+    store.settings.lastBackup && h('p', { class: 'hint' }, `${t('Last Backup')}: ${formatDate(new Date(store.settings.lastBackup), { dateStyle: 'medium', timeStyle: 'short' })}`),
+    h('div', { class: 'row-buttons' }, h('button', { onclick: () => welcome(render, true) }, t('Show Welcome Again'))),
+    privacySection(),
     h('p', { class: 'row-buttons' }, [[t('Privacy Policy'), 'privacy'], [t('Support'), 'support']].map(([label, page]) => h('button', { class: 'link', onclick: () => jn.openExternal(sitePage(page)) }, label))),
     h('p', { class: 'hint' }, `J Notes ${store.info.version} · ${store.info.dataDir}`)).childNodes);
   draw();
   sheet(t('Settings'), content, { wide: true });
 }
 
+/** La cuenta es opcional: solo reconoce la compra. La web trae la suya, arriba a la izquierda. */
+function accountSection() {
+  if (!jn.accountStatus) return '';
+  const box = h('div', { class: 'account-section' });
+  let offered = [];
+  const run = async work => {
+    box.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    try { show(await work()); } catch (e) { toast(e.message.replace(/^Error invoking remote method '\w+': (\w*Error: )?/, '')); run(jn.accountStatus); }
+  };
+  const show = who => box.replaceChildren(...(!who && !offered.length ? [] : [
+    h('h3', null, t('Account')),
+    h('p', { class: 'hint' }, t('Optional. It only recognizes your purchase: you never need it to write, and your notes are not uploaded.')),
+    who ? h('div', { class: 'row-buttons' }, h('span', { class: 'path' }, who.email, who.pro ? ' · J Notes Pro ✓' : ''),
+      h('button', { type: 'button', onclick: () => run(jn.accountSignOut) }, t('Sign Out')),
+      h('button', { type: 'button', class: 'danger', onclick: async () => {
+        if (await confirmBox(t('Delete Account'), t('Your account is deleted from the server and cannot be recovered. Your notes stay on this computer.'), t('Delete Account'))) run(jn.accountDelete);
+      } }, t('Delete Account')))
+      : h('div', { class: 'row-buttons' }, [['apple', 'Apple'], ['google', 'Google'], ['azure', 'Microsoft']].filter(([id]) => offered.includes(id)).map(([id, name]) =>
+        h('button', { type: 'button', onclick: () => run(() => jn.accountSignIn(id)) }, `${t('Sign in with')} ${name}`)))]));
+  Promise.all([jn.accountProviders(), jn.accountStatus()]).then(([ids, who]) => { offered = ids; show(who); }, () => {});
+  return box;
+}
 async function backup(into) {
   const folder = typeof into === 'string' ? into : await jn.chooseFolder(es('Carpeta para la copia', 'Backup folder'));
   if (!folder) return;
@@ -689,7 +923,8 @@ async function backup(into) {
   let pending = 0;
   for (const [kind, remote] of [['drawing', 'ink'], ['pdf', 'pdf'], ['m4a', 'audio'], ['img', 'images']]) pending += await jn.exchange(folder, kind, remote, M.liveBlobs(snapshot)[kind]);
   await jn.writeSync(folder, `${PREFIX}copia-${new Date().toISOString().slice(0, 10)}.json`, M.encodeLibrary(snapshot));
-  toast(pending ? es(`Copia creada; faltan ${pending} archivos.`, `Saved; ${pending} files missing.`) : es('Copia creada.', 'Backup saved.'));
+  await saveSettings({ lastBackup: Date.now() });
+  toast(pending ? es('Copia creada; faltan %lld archivos.', 'Saved; %lld files missing.', pending) : es('Copia creada.', 'Backup saved.'));
 }
 async function restore() {
   const folder = await jn.chooseFolder(es('Carpeta de la copia', 'Backup folder'));
@@ -718,13 +953,16 @@ async function exportAll() {
     const safe = s => s.replace(/[\\/:*?"<>|\x00-\x1f]/g, '-').slice(0, 60).replace(/[. ]+$/, '') || '-';
     const base = `${safe(notebook.title)}/${safe(section.title)}/${safe(page.title || t('Untitled'))} ${page.id.slice(0, 4)}`;
     await jn.writeExport(folder, base + '.md', new TextEncoder().encode(M.markdownFor(page)));
-    if (page.pdf) { const data = await jn.readBlob('pdf', page.pdf.fileID); if (data) await jn.writeExport(folder, base + '.pdf', data); }
+    // Cada nota sale también en PDF, como se ve; el PDF original de un documento va aparte.
+    if (page.pdf) await exportPDF(page.id, (_, data) => jn.writeExport(folder, base + '.pdf', data));
+    else if (jn.htmlToPDF) { const data = await notePDF(page.id); if (data) await jn.writeExport(folder, base + '.pdf', data); }
+    if (page.pdf) { const data = await jn.readBlob('pdf', page.pdf.fileID); if (data) await jn.writeExport(folder, base + ' original.pdf', data); }
     done++;
   }
-  toast(es(`Páginas exportadas: ${done}`, `Pages exported: ${done}`));
+  toast(es('Páginas exportadas: %lld', 'Pages exported: %lld', done));
 }
 
-// Avisos de tareas con fecha mientras la app está abierta.
+// Avisos de tareas con fecha. En Windows quedan programados en el sistema y suenan con la app cerrada.
 /** Una copia al día, mientras la app esté abierta. */
 async function daily() {
   const { dailyBackup, backedUp } = store.settings, today = new Date().toDateString();
@@ -733,7 +971,17 @@ async function daily() {
   try { await backup(dailyBackup); } catch { toast(es('La copia automática falló.', 'The automatic backup failed.')); }
 }
 const notified = new Set();
+let scheduled = false, plan = '';
+async function scheduleTasks() {
+  const list = datedTasks().filter(task => task.date > Date.now()).sort((a, b) => a.date - b.date).slice(0, 200)
+    .map(task => ({ at: +task.date, title: pageHidden(task.page) || vaultOf(store.lib, task.page) ? 'J Notes' : task.page.title || 'J Notes', body: pageHidden(task.page) || vaultOf(store.lib, task.page) ? t('Notifications') : task.line }));
+  const next = JSON.stringify(list);
+  if (next === plan) return;
+  plan = next;
+  scheduled = await jn.setReminders?.(list) ?? false;
+}
 function remind() {
+  scheduleTasks();
   const now = new Date(), today = now.toDateString() + store.settings.reviewAt;
   if (store.settings.reviewAt === now.toTimeString().slice(0, 5) && !notified.has(today)) {
     notified.add(today);
@@ -742,18 +990,20 @@ function remind() {
   }
   for (const task of datedTasks()) {
     const key = task.page.id + task.line, late = Date.now() - task.date;
-    if (late < 0 || late > 60e3 || notified.has(key)) continue;
+    if (scheduled || late < 0 || late > 60e3 || notified.has(key)) continue;
     notified.add(key);
     new Notification(task.page.title || 'J Notes', { body: task.line }).onclick = () => openPage(task.page.id);
   }
 }
 
 addEventListener('keydown', e => {
-  if (document.querySelector('dialog')) return;
+  if (document.querySelector('dialog:modal')) return;
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); e.shiftKey ? newNotebook() : newPage(); }
   if (mod && e.key === 'f' && !open) { e.preventDefault(); search_?.focus(); }
   if (mod && e.key === ',') { e.preventDefault(); settings(); }
+  if (mod && e.shiftKey && e.key.toLowerCase() === 'b') { e.preventDefault(); newPage({ isBoard: true }); }
+  if (mod && e.shiftKey && e.key.toLowerCase() === 'i') { e.preventDefault(); importFile(); }
   if (mod && e.shiftKey && e.key.toLowerCase() === 'd') { e.preventDefault(); toggleSplit(); }
   if (e.key === 'Escape' && open) { open = trail.pop() ?? null; beside = null; render(); }
 });
@@ -786,6 +1036,15 @@ subscribe(why => {
 render();
 welcome(render);
 if (store.settings.openLastPage) openPage(localStorage.getItem('lastPage'));
+/** Los archivos que Windows abre con J Notes se importan como los que se eligen. */
+async function takeOpened() {
+  const files = await jn.openedFiles?.();
+  if (!files?.length) return;
+  const first = await importFiles(files, currentSection());
+  if (first) openPage(first.id); else render();
+}
+jn.onOpenFiles?.(takeOpened);
+setTimeout(takeOpened, 1500);
 jn.onFlush(async () => { await flush(); if (store.settings.syncFolder) await sync(); });
 sync();
 watchFolder();

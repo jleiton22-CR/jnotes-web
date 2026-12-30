@@ -43,8 +43,8 @@ export function help() {
 }
 
 /** Solo en una instalación sin nada todavía. */
-export function welcome(redraw) {
-  if (store.settings.welcomed || store.settings.syncFolder || Object.keys(store.lib.notebooks).length) return;
+export function welcome(redraw, again = false) {
+  if (!again && (store.settings.welcomed || store.settings.syncFolder || Object.keys(store.lib.notebooks).length)) return;
   const place = h('span', { class: 'path' });
   const show = () => { place.textContent = folderName() ?? es('Solo en este equipo', 'Only on this computer'); };
   show();

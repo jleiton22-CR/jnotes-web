@@ -2,6 +2,8 @@
 // Mismo formato que el Mac: la tarjeta es un objeto «image» con url «jnotes-file:<archivo>»
 // y text = nombre; el archivo es además un adjunto.
 import * as M from '../core/model.js';
+import * as R from '../core/richtext.js';
+import { documentNotes } from './office.js';
 import { vaultOf } from '../core/vault.js';
 import { samples, decodeDrawing } from '../core/ink.js';
 import { store, device, changed } from './store.js';
@@ -65,13 +67,24 @@ async function bottom(pageID) {
   return low;
 }
 
+/** El documento en PDF, o null si no tiene texto. De Word, Excel y PowerPoint salen hojas con su texto; el diseño original no se conserva. */
+export async function documentPDF(file) {
+  if (extensionOf(file.name) === 'pdf') return file.data.slice();
+  const notes = await documentNotes(extensionOf(file.name), file.data, file.name.replace(/\.[^.]+$/, ''));
+  if (!notes.length) return null;
+  const escape = text => text.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  return jn.textToPDF(notes.map(n => ({ title: n.title, body: R.plain(n.body) })));
+}
+
 export async function insertDocument(pageID, file, { asPages, pdfIndex, place }) {
   if (refusesDocuments(pageID)) return toast(es('Las páginas cifradas no admiten archivos.', 'Encrypted pages take no files.'));
   if (file.data.length > FILE_LIMIT) return toast(t('%@ is larger than 50 MB and was not attached.', file.name));
   const add = element => { store.lib.elements[element.id] = element; };
   try {
     if (asPages) {
-      const doc = await openPDF(file.data.slice());
+      const source = await documentPDF(file);
+      if (!source) return toast(t('No text was found in those files.'));
+      const doc = await openPDF(source);
       let top = await bottom(pageID) + 24;
       for (let index = 0; index < Math.min(doc.numPages, SHEET_LIMIT); index++) {
         const shot = await renderPage(doc, index, 1200);

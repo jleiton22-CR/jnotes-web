@@ -68,7 +68,7 @@ export async function saveToCloud(pageID) {
     const free = await jn.freeName(folder, name, ['.pdf', '.md']);
     await jn.writeExport(folder, free + '.pdf', pdf);
     await jn.writeExport(folder, free + '.md', new TextEncoder().encode(M.markdownFor(page)));
-    toast(es(`Guardado: ${free}.pdf y ${free}.md`, `Saved: ${free}.pdf and ${free}.md`));
+    toast(es('Guardado: %@.pdf y %@.md', 'Saved: %@.pdf and %@.md', free, free));
   } catch {
     toast(es('No se pudo guardar. Puede que algún archivo aún se esté descargando.', 'Could not save.'));
   }

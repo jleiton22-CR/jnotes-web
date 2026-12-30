@@ -29,12 +29,15 @@ export async function editImage(id) {
   const data = element.fileID && await jn.readBlob('img', element.fileID);
   if (!data) return toast(t('This file is still downloading.'));
   const bitmap = await createImageBitmap(new Blob([data]));
-  const state = { turn: 0, left: 0, top: 0, right: 0, bottom: 0 };
+  const state = { turn: 0, tilt: 0, left: 0, top: 0, right: 0, bottom: 0 };
   const preview = h('canvas', { class: 'image-preview' });
   const render = () => {
     const side = state.turn % 180;
     const turned = new OffscreenCanvas(side ? bitmap.height : bitmap.width, side ? bitmap.width : bitmap.height), ctx = turned.getContext('2d');
-    ctx.translate(turned.width / 2, turned.height / 2); ctx.rotate(state.turn * Math.PI / 180); ctx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2);
+    // Al enderezar se amplía lo justo para que no queden esquinas vacías.
+    const lean = Math.abs(state.tilt) * Math.PI / 180, ratio = Math.max(turned.width / turned.height, turned.height / turned.width);
+    ctx.translate(turned.width / 2, turned.height / 2); ctx.rotate(state.tilt * Math.PI / 180);
+    ctx.scale(Math.cos(lean) + ratio * Math.sin(lean), Math.cos(lean) + ratio * Math.sin(lean)); ctx.rotate(state.turn * Math.PI / 180); ctx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2);
     const x = turned.width * state.left, y = turned.height * state.top;
     preview.width = Math.max(1, Math.round(turned.width * (1 - state.left - state.right)));
     preview.height = Math.max(1, Math.round(turned.height * (1 - state.top - state.bottom)));
@@ -43,6 +46,7 @@ export async function editImage(id) {
   render();
   const slider = (key, label) => h('label', { class: 'row' }, label, h('input', { type: 'range', min: 0, max: 0.45, step: 0.01, value: 0, oninput: e => { state[key] = +e.target.value; render(); } }));
   sheet(t('Edit'), [preview, h('button', { onclick: () => { state.turn = (state.turn + 90) % 360; render(); } }, t('Turn 90°')),
+    h('label', { class: 'row' }, es('Enderezar', 'Straighten'), h('input', { type: 'range', min: -15, max: 15, step: 0.5, value: 0, oninput: e => { state.tilt = +e.target.value; render(); } })),
     slider('left', es('Recortar izquierda', 'Crop left')), slider('right', es('Recortar derecha', 'Crop right')), slider('top', es('Recortar arriba', 'Crop top')), slider('bottom', es('Recortar abajo', 'Crop bottom'))],
   { buttons: close => [
     element.originalFileID && h('button', { onclick: async () => {

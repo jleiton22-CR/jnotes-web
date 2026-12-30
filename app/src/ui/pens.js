@@ -10,7 +10,7 @@ export const PENS = {
   pencil: ['✏️', 'Pencil', 'pencil', [3, 6, 12]],
   marker: ['🖍', 'Highlighter', 'marker', [12, 20, 32]],
 };
-const EXTRA = [['eraser', '⌫', 'Eraser'], ['lasso', '⭕', 'Select'], ['type', '⌶', 'Text'], ['space', '↕', 'Insert Space']];
+const EXTRA = [['eraser', '⌫', 'Eraser'], ['lasso', '⭕', 'Select'], ['laser', '🔴', 'Laser Pointer'], ['type', '⌶', 'Text'], ['space', '↕', 'Insert Space']];
 export const ERASERS = [6, 12, 24];
 
 const saved = JSON.parse(localStorage.getItem('pens') ?? '{}');
@@ -60,7 +60,9 @@ function options(event) {
     ink && tools.tool !== 'marker' && level(es('Presión', 'Pressure'), 'pressure'),
     ink && tools.tool !== 'marker' && level(es('Punta afilada', 'Tip Sharpness'), 'sharpness'),
     tools.tool === 'marker' && toggle(es('Resaltador recto', 'Straight Highlighter'), !!tools.straight, () => { tools.straight = !tools.straight; }),
+    tools.tool === 'eraser' && toggle(es('Borrar solo la parte tocada', 'Erase Only What You Touch'), !!tools.pixelEraser, () => { tools.pixelEraser = !tools.pixelEraser; }),
     tools.tool === 'eraser' && toggle(t('Eraser Only Removes Highlighter'), !!tools.markerOnly, () => { tools.markerOnly = !tools.markerOnly; }),
+    tools.tool === 'eraser' && toggle(t('Return to the Last Tool After Erasing'), !!tools.eraserReturns, () => { tools.eraserReturns = !tools.eraserReturns; }),
     tools.tool === 'lasso' && toggle(es('Rectángulo', 'Rectangle'), tools.lassoMode === 'rect', () => { tools.lassoMode = tools.lassoMode === 'rect' ? 'free' : 'rect'; }),
     ...(tools.tool === 'lasso' ? [['ink', es('Seleccionar escritura', 'Select Handwriting')], ['marker', es('Seleccionar resaltado', 'Select Highlighter')], ['objects', es('Seleccionar objetos', 'Select Objects')]]
       .map(([k, label]) => toggle(label, tools.filter[k], () => { tools.filter[k] = !tools.filter[k]; })) : []),
@@ -96,7 +98,7 @@ export function toolPalette(onChange, surfaces, insert) {
     bar.parentElement?.setAttribute('data-bar', tools.side);
     const ink = PENS[tools.tool] && pen(), sizes = tools.tool === 'eraser';
     // Como en Goodnotes: deshacer y rehacer al principio; texto e insertar al final.
-    const tool = ([id, icon, label]) => h('button', { class: tools.tool === id ? 'on' : '', title: t(label), onclick: () => { set(() => { if (id === 'type' && tools.tool !== 'type') tools.before = tools.tool; tools.tool = id; }); onChange(); } }, icon, h('small', null, t(label)));
+    const tool = ([id, icon, label]) => h('button', { class: tools.tool === id ? 'on' : '', title: t(label), onclick: () => { set(() => { if (id !== tools.tool) tools.before = tools.tool; tools.tool = id; }); onChange(); } }, icon, h('small', null, t(label)));
     own.replaceChildren(...[
       h('button', { title: es('Deshacer', 'Undo'), onclick: () => surfaces().forEach(s => s.undo()) }, '↶'),
       h('button', { title: es('Rehacer', 'Redo'), onclick: () => surfaces().forEach(s => s.redo()) }, '↷'),

@@ -48,9 +48,24 @@ export function pdfEditor(pageID, back) {
       h('button', { title: t('Zoom Window'), onclick: () => { zoom = Math.max(0.5, zoom - 0.25); build(); } }, '−'),
       h('button', { onclick: () => { zoom = Math.min(3, zoom + 0.25); build(); } }, '+'),
       h('button', { onclick: () => tool.organizePDF(pageID, build), title: t('Organize Pages') }, '▦'),
+      h('button', { class: localStorage.getItem('twoUp') === '1' ? 'on' : '', title: t('Two Pages'), onclick: async () => {
+        const two = localStorage.getItem('twoUp') !== '1';
+        localStorage.setItem('twoUp', two ? '1' : '');
+        localStorage.setItem('pdfAcross', '');
+        // Se ajusta para que las dos quepan a lo ancho.
+        const room = root.querySelector('.pdf-scroll')?.clientWidth, width = (await document_.getPage(1)).getViewport({ scale: 1 }).width;
+        zoom = two && room ? Math.max(0.3, Math.min(zoom, (room - 48) / (2 * width))) : 1;
+        build();
+      } }, '▯▯'),
+      h('button', { class: localStorage.getItem('pdfAcross') === '1' ? 'on' : '', title: es('Pasar de lado', 'Scroll Sideways'), onclick: () => {
+        localStorage.setItem('pdfAcross', localStorage.getItem('pdfAcross') === '1' ? '' : '1');
+        localStorage.setItem('twoUp', '');
+        build();
+      } }, '⇆'),
       h('button', { class: thumbnails ? 'on' : '', title: es('Miniaturas', 'Thumbnails'), onclick: () => { thumbnails = !thumbnails; build(); } }, '▥'),
       h('button', { class: selecting ? 'on' : '', title: es('Seleccionar texto', 'Select text'), onclick: () => { selecting = !selecting; build(); } }, 'T↔'),
       h('button', { onclick: () => tool.assistant(pageID), title: t('Assistant') }, '✨'),
+      h('button', { onclick: async () => tool.takeNotes(pageID, await pdfText(await jn.readBlob('pdf', page.pdf.fileID))), title: t('Take Notes') }, '📝'),
       h('button', { onclick: e => menu(e, [{ label: 'PDF', action: () => tool.exportRange(pageID) }, { label: 'PDF · ' + t('Editable Annotations'), action: () => tool.exportEditablePDF(pageID) }, { label: t('Save to Cloud or Files…'), action: () => saveToCloud(pageID) }]) }, '⇪ ' + t('Export')),
       h('button', { onclick: e => menu(e, [
         { label: t('Study Cards'), action: () => tool.studyCards(pageID) },
@@ -65,8 +80,9 @@ export function pdfEditor(pageID, back) {
         { label: t('Delete Page'), danger: true, action: () => { M.deletePage(store.lib, pageID, device()); changed(); back(); } },
       ]) }, '⋯'));
     if (!data) { root.replaceChildren(toolbar, h('div', { class: 'empty-state' }, h('p', null, t('This file is still downloading.')))); return; }
-    const scroller = h('div', { class: 'pdf-scroll' + (selecting ? ' selecting' : '') });
-    const position = root.querySelector('.pdf-scroll')?.scrollTop ?? 0;
+    const twoUp = localStorage.getItem('twoUp') === '1';
+    const scroller = h('div', { class: 'pdf-scroll' + (selecting ? ' selecting' : '') + (twoUp ? ' two' : localStorage.getItem('pdfAcross') === '1' ? ' across' : '') });
+    const position = root.querySelector('.pdf-scroll')?.scrollTop ?? 0, across = root.querySelector('.pdf-scroll')?.scrollLeft ?? 0;
     observer?.disconnect();
     const strip = h('div', { class: 'thumbnails' });
     const bar = selecting ? h('div', { class: 'palette' },
@@ -93,9 +109,10 @@ export function pdfEditor(pageID, back) {
       observer.observe(holder);
     }
     scroller.scrollTop = position;
+    scroller.scrollLeft = across;
   }
 
-  const jump = index => root.querySelectorAll('.pdf-page')[index]?.scrollIntoView({ block: 'start' });
+  const jump = index => root.querySelectorAll('.pdf-page')[index]?.scrollIntoView({ block: 'start', inline: 'start' });
   async function indexOfDest(dest) {
     const target = typeof dest === 'string' ? await document_.getDestination(dest) : dest;
     return target ? document_.getPageIndex(target[0]) : null;

@@ -6,21 +6,85 @@ function anchor(b, side) {
   return side === 'left' ? [b.x, b.y + b.height / 2] : side === 'right' ? [b.x + b.width, b.y + b.height / 2]
     : side === 'top' ? [b.x + b.width / 2, b.y] : [b.x + b.width / 2, b.y + b.height];
 }
-export function connectorPath(a, b) {
-  const across = (b.x + b.width / 2) - (a.x + a.width / 2), down = (b.y + b.height / 2) - (a.y + a.height / 2);
-  if (Math.abs(across) >= Math.abs(down)) {
-    const start = anchor(a, across >= 0 ? 'right' : 'left'), end = anchor(b, across >= 0 ? 'left' : 'right');
-    const middle = (start[0] + end[0]) / 2;
-    return [start, [middle, start[1]], [middle, end[1]], end];
-  }
-  const start = anchor(a, down >= 0 ? 'bottom' : 'top'), end = anchor(b, down >= 0 ? 'top' : 'bottom');
-  const middle = (start[1] + end[1]) / 2;
-  return [start, [start[0], middle], [end[0], middle], end];
+/** El lado de la caja más cercano a un punto dado en fracciones de ella. */
+export function sideAt(u, v) {
+  return [['left', u], ['right', 1 - u], ['top', v], ['bottom', 1 - v]].reduce((best, x) => (x[1] < best[1] ? x : best))[0];
 }
-/** Marco y texto "elbow x1 y1 x2 y2…" (fracciones del marco), como los guarda el Mac. */
-export function connectorShape(a, b) {
+/** Dónde cae un punto en el borde de una caja, en fracciones: cualquier punto, no solo el centro de un lado. */
+export function anchorOn(box, x, y) {
+  let u = Math.min(1, Math.max(0, (x - box.x) / Math.max(box.width, 1))), v = Math.min(1, Math.max(0, (y - box.y) / Math.max(box.height, 1)));
+  const side = sideAt(u, v);
+  if (side === 'left') u = 0; else if (side === 'right') u = 1; else if (side === 'top') v = 0; else v = 1;
+  return [u, v];
+}
+const NORMAL = { left: [-1, 0], right: [1, 0], top: [0, -1], bottom: [0, 1] };
+function cubic(s, c1, c2, e, steps) {
+  return Array.from({ length: steps + 1 }, (_, i) => {
+    const t = i / steps, r = 1 - t;
+    return [0, 1].map(k => r * r * r * s[k] + 3 * r * r * t * c1[k] + 3 * r * t * t * c2[k] + t * t * t * e[k]);
+  });
+}
+/**
+ * Los puntos del camino de una caja a otra. Sin anclas sale y llega por los lados enfrentados;
+ * `bend` tira de su mitad y `curved` lo hace una curva suave de 25 puntos.
+ */
+export function connectorPath(a, b, { anchors, bend, curved } = {}) {
+  const across = (b.x + b.width / 2) - (a.x + a.width / 2), down = (b.y + b.height / 2) - (a.y + a.height / 2);
+  const flat = Math.abs(across) >= Math.abs(down);
+  const end = (box, i, fallback) => {
+    if (anchors?.length === 4 && anchors[i] >= 0 && anchors[i + 1] >= 0) {
+      const u = anchors[i], v = anchors[i + 1];
+      return [[box.x + box.width * u, box.y + box.height * v], sideAt(u, v)];
+    }
+    return [anchor(box, fallback), fallback];
+  };
+  const [start, out] = end(a, 0, flat ? (across >= 0 ? 'right' : 'left') : (down >= 0 ? 'bottom' : 'top'));
+  const [finish, into] = end(b, 2, flat ? (across >= 0 ? 'left' : 'right') : (down >= 0 ? 'top' : 'bottom'));
+  const dx = bend?.length === 2 ? bend[0] : 0, dy = bend?.length === 2 ? bend[1] : 0;
+  if (curved) {
+    const reach = (p, q) => Math.max(30, Math.hypot(q[0] - p[0], q[1] - p[1]) / 2);
+    const off = (p, side, by) => [p[0] + NORMAL[side][0] * by, p[1] + NORMAL[side][1] * by];
+    const whole = reach(start, finish);
+    const plain = cubic(start, off(start, out, whole), off(finish, into, whole), finish, 24);
+    if (!dx && !dy) return plain;
+    // Dos mitades por el punto del que se tiró: los extremos siguen saliendo de frente.
+    const middle = [plain[12][0] + dx, plain[12][1] + dy];
+    const length = Math.max(Math.hypot(finish[0] - start[0], finish[1] - start[1]), 1);
+    const along = [(finish[0] - start[0]) / length, (finish[1] - start[1]) / length];
+    const first = reach(start, middle), second = reach(middle, finish);
+    return [...cubic(start, off(start, out, first), [middle[0] - along[0] * first / 2, middle[1] - along[1] * first / 2], middle, 12),
+      ...cubic(middle, [middle[0] + along[0] * second / 2, middle[1] + along[1] * second / 2], off(finish, into, second), finish, 12).slice(1)];
+  }
+  const outFlat = out === 'left' || out === 'right', intoFlat = into === 'left' || into === 'right';
+  if (outFlat && intoFlat) {
+    // Dos extremos en el mismo lado lo rodean.
+    const middle = (out === into ? (out === 'right' ? Math.max(start[0], finish[0]) + 40 : Math.min(start[0], finish[0]) - 40) : (start[0] + finish[0]) / 2) + dx;
+    return [start, [middle, start[1]], [middle, finish[1]], finish];
+  }
+  if (!outFlat && !intoFlat) {
+    const middle = (out === into ? (out === 'bottom' ? Math.max(start[1], finish[1]) + 40 : Math.min(start[1], finish[1]) - 40) : (start[1] + finish[1]) / 2) + dy;
+    return [start, [start[0], middle], [finish[0], middle], finish];
+  }
+  const corner = outFlat ? [finish[0], start[1]] : [start[0], finish[1]];
+  if (!dx && !dy) return [start, corner, finish];
+  const pulled = [corner[0] + dx, corner[1] + dy];
+  return outFlat ? [start, [pulled[0], start[1]], pulled, [finish[0], pulled[1]], finish] : [start, [start[0], pulled[1]], pulled, [pulled[0], finish[1]], finish];
+}
+/** La mitad del camino, donde va el punto que lo dobla. */
+export function middleOf(points) {
+  if (points.length === 25) return points[12];
+  const lengths = points.slice(1).map((p, i) => Math.hypot(p[0] - points[i][0], p[1] - points[i][1]));
+  let left = lengths.reduce((n, l) => n + l, 0) / 2;
+  for (let i = 0; i < lengths.length; i++) {
+    if (left <= lengths[i] && lengths[i] > 0) return [0, 1].map(k => points[i][k] + (points[i + 1][k] - points[i][k]) * left / lengths[i]);
+    left -= lengths[i];
+  }
+  return points[0] ?? [0, 0];
+}
+/** Marco y texto "elbow x1 y1 x2 y2…" (fracciones del marco), como los guarda el Mac. `how`: el propio conector. */
+export function connectorShape(a, b, how) {
   // Una caja girada se une por el borde de la caja recta que la envuelve.
-  const points = connectorPath(covered(a), covered(b)), xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+  const points = connectorPath(covered(a), covered(b), how), xs = points.map(p => p[0]), ys = points.map(p => p[1]);
   const left = Math.min(...xs), top = Math.min(...ys);
   const width = Math.max(Math.max(...xs) - left, 1), height = Math.max(Math.max(...ys) - top, 1);
   return { x: left, y: top, width, height, shape: 'elbow ' + points.map(([x, y]) => ((x - left) / width).toFixed(4) + ' ' + ((y - top) / height).toFixed(4)).join(' ') };

@@ -1,5 +1,6 @@
 // Panel de páginas y «añadir, copiar, pegar, girar», como PagesPanel.swift.
 import { store, device, changed, update, keepVersion, drawingFor, storeDrawing } from './store.js';
+import { inkThumb } from './canvas.js';
 import * as M from '../core/model.js';
 import * as R from '../core/richtext.js';
 import { vaultOf } from '../core/vault.js';
@@ -87,7 +88,7 @@ export function pagesPanel(pageID, papers) {
     body.className = 'pages-panel' + (tab === 0 ? ' thumbs' : '');
     if (tab === 0) {
       body.replaceChildren(...pages.map(p => h('button', { class: 'thumb' + (p.id === pageID ? ' on' : ''), onclick: () => go(p.id), oncontextmenu: e => menu(e, pageActions(p.id, papers, () => panel.close())) },
-        h('b', null, title(p)), h('small', null, R.plain(p.body || p.inkText).slice(0, 140)), h('small', null, formatDate(M.toDate(p.stamp.updatedAt))))));
+        h('b', null, title(p)), p.inkID && !p.body && !p.sealed ? inkThumb(p) : h('small', null, R.plain(p.body || p.inkText).slice(0, 140)), h('small', null, formatDate(M.toDate(p.stamp.updatedAt))))));
     } else if (tab === 1) body.replaceChildren(...M.outline(store.lib, store.lib.pages[pageID].sectionID).map(x => row(x.page, title(x.page), x.depth)));
     else if (tab === 2) {
       const marked = pages.filter(p => p.isFavorite);
