@@ -60,3 +60,9 @@ body.buy { font: 16px system-ui; color-scheme: light dark; max-width: 32rem; mar
 #sidebar footer button.link { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; min-height: 36px; padding: 8px 12px; border-radius: 980px; background: var(--accent); color: #fff; font-size: 13px; font-weight: 600; white-space: normal; }
 #sidebar footer button.link::before { content: "⟳"; font-size: 15px; line-height: 1; }
 #sidebar footer button.link:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
+
+/* La tuerca de Ajustes casi no se veía. */
+#sidebar header button:last-of-type { font-size: 26px; line-height: 1; min-width: 40px; min-height: 40px; padding: 4px; }
+/* El icono junto al nombre. */
+#sidebar header h1 { display: flex; align-items: center; gap: 8px; }
+#sidebar header h1::before { content: ""; width: 30px; height: 30px; flex: none; background: url(src/ui/icon.png) center / contain no-repeat; }
