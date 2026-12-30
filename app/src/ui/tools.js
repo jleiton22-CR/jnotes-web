@@ -572,6 +572,8 @@ export function assistant(pageID) {
   };
   const useful = h('button', { onclick: () => { rate(true); useful.disabled = true; } }, '👍 ' + t('Helpful'));
   verdict.append(useful, h('button', { onclick: () => { rate(false); last.again(); } }, '👎 ' + t('Not Helpful, Try Again')));
+  // La Tienda exige poder avisar de una respuesta inapropiada del modelo.
+  verdict.append(h('button', { class: 'link', onclick: () => jn.openExternal(`https://jnotes.jglapps.com/${document.documentElement.lang.startsWith('es') ? 'es/' : ''}support`) }, es('Reportar respuesta', 'Report response')));
   const clear = () => { sources.replaceChildren(); verdict.hidden = true; };
   const answer = async (task, again, prompt, lines = []) => {
     clear();

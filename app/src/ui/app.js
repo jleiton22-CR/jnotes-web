@@ -289,7 +289,7 @@ function drawSidebar() {
     group('notebooks', t('Notebooks'), notebooks.filter(n => !n.folder).map(notebookRows),
       folders.map(path => [row({ kind: 'folder', id: path }, '🗀', path.split('/').at(-1), null, emptyFolder(path) ? () => [{ label: t('Delete Folder'), danger: true, action: () => removeFolder(path) }] : null, ' depth' + Math.min(3, path.split('/').length - 1)), h('div', { class: 'nested' }, notebooks.filter(n => n.folder === path).map(notebookRows))])),
     h('button', { class: 'nav add', onclick: newClick }, h('i', null, '+'), h('span', null, t('New'))));
-  $sidebar.replaceChildren(window.jnAccount.bar(), h('header', null, h('h1', null, 'J Notes'), h('button', { title: es('Ayuda', 'Help'), onclick: help }, '?'), h('button', { title: t('Settings'), onclick: settings }, '⚙')), list,
+  $sidebar.replaceChildren(h('div', { class: 'top-bar' }, window.jnAccount.bar()), h('header', null, h('h1', null, 'J Notes'), h('button', { title: es('Ayuda', 'Help'), onclick: help }, '?'), h('button', { title: t('Settings'), onclick: settings }, '⚙')), list,
     h('footer', null, store.syncing ? '⟳ ' + t('Syncing…') : store.status || (store.settings.syncFolder ? '✓ ' + t('Last Sync') + ' ' + (store.lastSync?.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) ?? '—') : h('button', { class: 'link', onclick: settings }, es9('Activar sincronización con iPhone', 'Set up sync')))));
   list.scrollTop = scroll;
 }
@@ -455,11 +455,11 @@ function drawContent() {
     holder = h('div', { class: 'content' });
     heading = h('h2');
     $main.replaceChildren(h('header', { class: 'toolbar' }, heading, h('span', { class: 'grow' }),
-      h('button', { onclick: () => newPage() }, '✎ ' + t('Quick Note')),
-      h('button', { onclick: importFile }, '⇩ ' + t('Import File')),
+      h('button', { onclick: () => newPage() }, h('span', { class: 'ico quick' }), t('Quick Note')),
+      h('button', { onclick: importFile }, h('span', { class: 'ico import' }), t('Import File')),
       h('button', { class: 'primary new', onclick: newClick }, '+ ' + t('New')),
-      h('button', { onclick: e => menu(e, [['Modified', 'modified'], ['Created', 'created'], ['Title', 'title']].map(([l, v]) => ({ label: t(l), checked: (store.settings.pageSort ?? 'modified') === v, action: () => { saveSettings({ pageSort: v }); refreshContent(); } }))) }, '⇅ ' + t('Sort')),
-      search_), holder);
+      h('button', { onclick: e => menu(e, [['Modified', 'modified'], ['Created', 'created'], ['Title', 'title']].map(([l, v]) => ({ label: t(l), checked: (store.settings.pageSort ?? 'modified') === v, action: () => { saveSettings({ pageSort: v }); refreshContent(); } }))) }, h('span', { class: 'ico sort' }), t('Sort')),
+      search_, themeSwitch()), holder);
   }
   refreshContent();
 }
@@ -591,7 +591,23 @@ async function annual() {
 
 // Ajustes
 const applySpelling = () => jn.spellcheck(store.settings.writingPrediction ?? true, [document.documentElement.lang, navigator.language], es('Añadir al diccionario', 'Add to dictionary'));
+const isDark = () => {
+  const theme = document.documentElement.dataset.theme;
+  return theme === 'dark' || (theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+};
+function paintSwitch(button) {
+  button.setAttribute('aria-checked', String(isDark()));
+  button.firstChild.textContent = isDark() ? '☾' : '☀︎';
+}
+function themeSwitch() {
+  const label = es('Modo oscuro', 'Dark mode');
+  const button = h('button', { class: 'theme-switch', role: 'switch', 'aria-label': label, title: label,
+    onclick: async () => { await saveSettings({ theme: isDark() ? 'light' : 'dark' }); applyAppearance(); render(); } }, h('span'));
+  paintSwitch(button);
+  return button;
+}
 function applyAppearance() {
+  queueMicrotask(() => document.querySelectorAll('.theme-switch').forEach(paintSwitch));
   document.documentElement.dataset.theme = store.settings.theme ?? 'system';
   document.documentElement.style.setProperty('--accent', '#' + (store.settings.accent ?? '3B82F6'));
   // Accesibilidad: solo cambia la aplicación, no la hoja ni lo que se guarda.

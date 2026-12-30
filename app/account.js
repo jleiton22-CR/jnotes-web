@@ -22,6 +22,8 @@ const save = value => {
   if (value) localStorage.setItem('jnSession', JSON.stringify(value));
   else { localStorage.removeItem('jnSession'); localStorage.removeItem('jnPro'); cache = null; }
   draw();
+  // Sin cuenta no hay app: se tapa todo y se vuelve a empezar.
+  if (!value && inside) { inside = false; wall(); setTimeout(() => location.reload(), 1500); }
 };
 const api = async (path, { token, body } = {}) => {
   const reply = await fetch(config.supabaseUrl + path, {
@@ -209,8 +211,46 @@ function draw() {
 }
 
 const ready = finishSignIn().then(() => { refresh(); });
+
+// ───── Sin cuenta no se usa la web ─────
+// Mientras está la pantalla de entrada, teclado y arrastrar no llegan a la app.
+let locked = false, inside = false;
+for (const type of ['keydown', 'paste', 'dragover', 'drop']) addEventListener(type, e => {
+  if (!locked) return;
+  e.stopImmediatePropagation();
+  if (type === 'dragover' || type === 'drop') e.preventDefault();
+}, true);
+/** Pantalla de entrada a toda página, sin botón de cerrar. */
+function wall() {
+  locked = true;
+  document.querySelector('.web-block.gate')?.remove();
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  const box = el('dialog', { className: 'account welcome', open: true },
+    el('img', { className: 'logo', src: 'src/ui/icon.png', alt: '' }),
+    el('h2', { textContent: say('Entra a J Notes', 'Sign in to J Notes') }),
+    el('p', { textContent: say('Necesitas una cuenta para usar J Notes. Si no tienes una, se crea al continuar.', 'You need an account to use J Notes. If you do not have one, it is created when you continue.') }),
+    el('div', { className: 'providers' }, ...providers()),
+    el('p', { className: 'fine' },
+      el('a', { href: '../terms', textContent: say('Términos', 'Terms') }), ' · ',
+      el('a', { href: '../privacy', textContent: say('Privacidad', 'Privacy') })));
+  document.body.append(el('div', { className: 'web-block gate' }, box));
+  // Si el servidor contesta después, se quitan los accesos que no estén activados.
+  api('/auth/v1/settings').then(v => { enabled = v.external; box.querySelector('.providers').replaceChildren(...providers()); }, () => {});
+}
+/** Se resuelve solo con una cuenta; sin ella la app no llega a cargar (entrar recarga la página). */
+async function gate() {
+  if (!configured || open) return;
+  if (!session) { wall(); await new Promise(() => {}); }
+  inside = true;
+  // Se comprueba sin hacer esperar: sin conexión vale la sesión guardada.
+  token().then(access => access && api('/auth/v1/user', { token: access })).catch(e => { if (e.status === 401 || e.status === 403) save(null); });
+}
+addEventListener('storage', e => {
+  if (e.key === 'jnSession' && (e.newValue ? locked : inside)) location.reload();
+});
+
 window.jnAccount = {
-  ready, pro, refresh, token, offer,
+  ready, gate, pro, refresh, token, offer,
   get user() { return session?.user ?? null; },
   /** Verdadero si la función se puede usar; si no, muestra la oferta. */
   require() { if (pro()) return true; offer(); return false; },

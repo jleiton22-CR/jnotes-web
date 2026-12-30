@@ -4,6 +4,7 @@ import * as M from '../core/model.js';
 import { samples, apply, decodeDrawing, encodeDrawing } from '../core/ink.js';
 import { editImage } from './extras.js';
 import * as S from '../core/shapes.js';
+import * as G from '../core/selection.js';
 import { outlineOf, touches, snap, straight, nibFactors, nibPressure, neighbor, connectorShape, sheetPoints } from '../core/connect.js';
 import { tools, toolPalette, pen, inkType, quickMenu, ERASERS } from './pens.js';
 export { tools, toolPalette };
@@ -125,7 +126,7 @@ export function inkSurface(pageID, surface, mode) {
   function redraw() {
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, width, height);
-    drawing.strokes.forEach((s, i) => { ctx.globalAlpha = 1; if (!selected.has(i)) drawStroke(ctx, s, shade()); else { ctx.save(); ctx.shadowColor = '#007aff'; ctx.shadowBlur = 8; drawStroke(ctx, s, shade()); ctx.restore(); } });
+    drawing.strokes.forEach((s, i) => { ctx.globalAlpha = 1; if (lifted && selected.has(i)) return; if (!selected.has(i)) drawStroke(ctx, s, shade()); else { ctx.save(); ctx.shadowColor = '#007aff'; ctx.shadowBlur = 8; drawStroke(ctx, s, shade()); ctx.restore(); } });
     for (const s of above) { ctx.globalAlpha = 1; drawStroke(ctx, s, shade()); }
   }
   // Capas creadas en el iPad o el Mac: aquí se ven; se escribe en la página.
@@ -148,7 +149,11 @@ export function inkSurface(pageID, surface, mode) {
     size(); redraw();
   }
   /** Cada paso guarda el dibujo anterior y los objetos que se pusieron o quitaron con él. */
-  const flip = ids => { for (const id of ids) update('elements', id, r => { r.stamp.isDeleted = !r.stamp.isDeleted; }, 'ink'); };
+  const flip = ids => {
+    // Primero cambian todos: rehacer un conector con un extremo aún sin volver lo borraría.
+    for (const id of ids) { const stamp = store.lib.elements[id].stamp; stamp.isDeleted = !stamp.isDeleted; }
+    for (const id of ids) update('elements', id, () => {}, 'ink');
+  };
   /** Pone los objetos en otro sitio y devuelve dónde estaban. */
   const put = places => places.map(([id, next]) => {
     const old = store.lib.elements[id], before = Object.fromEntries(Object.keys(next).map(k => [k, old[k]]));
@@ -163,7 +168,7 @@ export function inkSurface(pageID, surface, mode) {
     elements = [...lines, ...elements];
     const step = { drawing: changes && drawing, elements, places: [] };
     undoStack.push(step); redoStack.length = 0;
-    selected.clear(); picked.clear();
+    closeSelection();
     if (changes) drawing = await surface.save(drawing, changes);
     flip(elements);
     step.places = put(places);
@@ -179,7 +184,7 @@ export function inkSurface(pageID, surface, mode) {
     if (target.drawing) drawing = await surface.save(target.drawing, {});
     flip(target.elements);
     back.places = put(target.places ?? []);
-    selected.clear(); picked.clear(); root.querySelector('.selection-bar')?.remove();
+    closeSelection();
     size(); redraw();
     if (target.elements.length || target.places?.length) showElements();
   }
@@ -188,7 +193,6 @@ export function inkSurface(pageID, surface, mode) {
   const selected = new Set(), picked = new Set();
   let wiped = null, lastAt = null, edge = null;
   const items = () => surface.elements().filter(e => picked.has(e.id));
-  const holds = (e, p) => p.x >= e.x && p.x <= e.x + e.width && p.y >= e.y && p.y <= e.y + e.height;
 
   // Regla: se arrastra para moverla y la rueda la gira; lo que se traza junto a un borde sale recto.
   const ruler = { x: 360, y: 260, angle: 0 };
@@ -221,7 +225,8 @@ export function inkSurface(pageID, surface, mode) {
     const t = edge.u[0] * (p.x - ruler.x) + edge.u[1] * (p.y - ruler.y);
     return { ...p, x: ruler.x + t * edge.u[0] + edge.n[0] * edge.d, y: ruler.y + t * edge.u[1] + edge.n[1] * edge.d };
   };
-  let points = null, start = 0, loop = null, moving = null, space = null;
+  let points = null, start = 0, loop = null, space = null;
+  let lifted = false, dragging = null, madeWith = null;
   const shade = () => surface.pdfIndex === undefined && darkPaper(surface.tint);
   // Reposo antes de levantar: al menos 0,45 s sin moverse más de 6 px.
   let rest = null;
@@ -269,7 +274,7 @@ export function inkSurface(pageID, surface, mode) {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     // Un segundo dedo es un gesto (pasar página), no otro trazo: se descarta lo empezado.
     if (e.pointerType === 'touch' && !e.isPrimary) {
-      points = loop = moving = space = null;
+      points = loop = space = null;
       live.getContext('2d').clearRect(0, 0, width, height);
       return;
     }
@@ -279,9 +284,8 @@ export function inkSurface(pageID, surface, mode) {
     if (eraser) { erasing = new Set(erasable(at(e))); wiped = new Set(); lastAt = at(e); wipe(lastAt, lastAt); preview(); }
     else if (tools.tool === 'space') space = { y: at(e).y, by: 0 };
     else if (tools.tool === 'type') { e.preventDefault(); typeAt(at(e)); }
-    else if ((selected.size && hit(at(e), 14).some(i => selected.has(i))) || items().some(x => holds(x, at(e)))) moving = { from: at(e), by: { x: 0, y: 0 } };
     else {
-      if (selected.size || picked.size) { selected.clear(); picked.clear(); root.querySelector('.selection-bar')?.remove(); redraw(); mark(); }
+      if (selected.size || picked.size) { closeSelection(); redraw(); mark(); }
       if (tools.tool === 'lasso') loop = [at(e)];
       else { edge = edgeAt(at(e)); points = [ruled(pointFor(e))]; rest = { x: e.clientX, y: e.clientY, since: performance.now() }; }
     }
@@ -294,17 +298,6 @@ export function inkSurface(pageID, surface, mode) {
       ctx.clearRect(0, 0, width, height);
       ctx.fillStyle = '#007aff33'; ctx.fillRect(0, Math.min(space.y, space.y + space.by), width, Math.abs(space.by));
       ctx.fillStyle = '#007aff'; ctx.fillRect(0, space.y, width, 1.5);
-      return;
-    }
-    if (moving) {
-      const p = at(e);
-      moving.by = { x: p.x - moving.from.x, y: p.y - moving.from.y };
-      ctx.clearRect(0, 0, width, height);
-      ctx.save(); ctx.translate(moving.by.x, moving.by.y);
-      for (const i of selected) drawStroke(ctx, drawing.strokes[i], shade());
-      ctx.strokeStyle = '#007aff'; ctx.setLineDash([5, 4]);
-      for (const x of items()) ctx.strokeRect(x.x, x.y, x.width, x.height);
-      ctx.restore();
       return;
     }
     if (loop) {
@@ -334,16 +327,11 @@ export function inkSurface(pageID, surface, mode) {
       const removed = erasing, gone = [...wiped]; erasing = wiped = null;
       if (removed.size || gone.length) await commit(removed.size ? { removed } : null, gone);
     }
-    else if (moving) {
-      const { by } = moving; moving = null;
-      if (Math.hypot(by.x, by.y) <= 2) return;
-      const places = items().filter(e => !e.isLocked && !e.ends).map(e => [e.id, { x: Math.max(0, e.x + by.x), y: Math.max(0, e.y + by.y) }]);
-      await commit(selected.size ? { move: new Map([...selected].map(i => [i, [by.x, by.y]])) } : null, [], places);
-    } else if (loop) {
+    else if (loop) {
       const poly = loop; loop = null;
       const filter = tools.filter;
       drawing.strokes.forEach((s, i) => { if (filter[s.ink.type === 'marker' ? 'marker' : 'ink'] && (s.samples ??= samples(s)).filter(p => inside(poly, p)).length > s.samples.length * 0.6) selected.add(i); });
-      if (filter.objects) for (const e of surface.elements()) if (!e.isLocked && !e.ends && inside(poly, { x: e.x + e.width / 2, y: e.y + e.height / 2 })) picked.add(e.id);
+      if (filter.objects) for (const e of surface.elements()) if (!e.isLocked && inside(poly, { x: e.x + e.width / 2, y: e.y + e.height / 2 })) picked.add(e.id);
       redraw(); mark(); selectionBar();
     } else if (points) {
       let done = points; points = null;
@@ -443,7 +431,7 @@ export function inkSurface(pageID, surface, mode) {
   const moved = (s, dx, dy) => ({ ink: s.ink, points: s.points.map(p => { const [x, y] = apply(s.transform, p.x, p.y); return { ...p, x: x + dx, y: y + dy }; }) });
   const mark = () => { for (const n of layer.children) n.classList.toggle('picked', picked.has(n.dataset.id)); };
   function align(how) {
-    const list = items(), min = k => Math.min(...list.map(e => e[k])), end = (k, s) => Math.max(...list.map(e => e[k] + e[s]));
+    const list = items().filter(e => !e.ends), min = k => Math.min(...list.map(e => e[k])), end = (k, s) => Math.max(...list.map(e => e[k] + e[s]));
     const places = [];
     if (how.startsWith('spread')) {
       const [k, s] = how === 'spreadX' ? ['x', 'width'] : ['y', 'height'];
@@ -456,29 +444,168 @@ export function inkSurface(pageID, surface, mode) {
       const low = min(k), high = end(k, s);
       for (const e of list) places.push([e.id, { [k]: how === 'left' || how === 'top' ? low : how === 'right' || how === 'bottom' ? high - e[s] : (low + high - e[s]) / 2 }]);
     }
-    root.querySelector('.selection-bar')?.remove();
     commit(null, [], places);
   }
-  function selectionBar() {
-    root.querySelector('.selection-bar')?.remove();
-    if (!selected.size && !picked.size) return;
-    const first = selected.size ? drawing.strokes[[...selected][0]].samples[0] : items()[0];
-    const close = () => root.querySelector('.selection-bar')?.remove();
-    const duplicate = () => {
-      close();
-      const copies = items().map(e => ({ ...structuredClone(e), id: M.uuid(), stamp: M.newStamp(device()), createdAt: M.now(), x: e.x + 24, y: e.y + 24 }));
-      for (const copy of copies) { copy.stamp.isDeleted = true; store.lib.elements[copy.id] = copy; }
-      commit(selected.size ? { added: [...selected].map(i => moved(drawing.strokes[i], 24, 24)) } : null, copies.map(c => c.id));
+  // Lo elegido con el lazo: marco que se arrastra, esquinas que escalan, tirador que gira y barra de acciones.
+  // En las hojas de un PDF solo se mueve, como en el iPad.
+  const full = surface.pdfIndex === undefined;
+  const strokeBox = (stroke, matrix = G.IDENTITY) => {
+    const grow = Math.sqrt(Math.abs(matrix[0] * matrix[3] - matrix[1] * matrix[2]));
+    return G.union((stroke.samples ??= samples(stroke)).map(p => {
+      const [x, y] = apply(matrix, p.x, p.y), w = p.width * grow;
+      return { x: x - w / 2, y: y - w / 2, width: w, height: w };
+    }));
+  };
+  const chosenBox = () => G.union([...[...selected].map(i => strokeBox(drawing.strokes[i])), ...items().map(G.covered)].filter(Boolean));
+  const dropFrame = () => root.querySelectorAll('.selection-bar, .selection-frame').forEach(n => n.remove());
+  function closeSelection() { dragging = null; lifted = false; selected.clear(); picked.clear(); dropFrame(); live.getContext('2d').clearRect(0, 0, width, height); }
+
+  /** Mueve, escala o gira todo lo elegido en un solo paso que se puede deshacer; la selección sigue. */
+  async function transform(matrix, change) {
+    const strokes = [...selected], ids = [...picked];
+    const after = items().filter(e => !e.isLocked && !e.ends).map(change);
+    const box = G.union([...strokes.map(i => strokeBox(drawing.strokes[i], matrix)), ...after.map(G.covered)].filter(Boolean));
+    if (!box) return selectionBar(madeWith);
+    const back = G.shift(box);
+    const moved = [...matrix.slice(0, 4), matrix[4] + back.x, matrix[5] + back.y];
+    const places = after.map(e => [e.id, Object.fromEntries(['x', 'y', 'width', 'height', 'fontSize', 'lineHeight', 'angle'].filter(k => k in e).map(k => [k, k === 'x' ? e.x + back.x : k === 'y' ? e.y + back.y : e[k]]))]);
+    const tool = madeWith;
+    await commit(strokes.length ? { change: new Map(strokes.map(i => [i, moved])) } : null, [], places);
+    select(strokes, ids, tool);
+  }
+  function select(strokes, ids, tool = tools.tool) {
+    selected.clear(); picked.clear();
+    for (const i of strokes) selected.add(i);
+    for (const id of ids) picked.add(id);
+    redraw(); mark(); selectionBar(tool);
+  }
+
+  function copy() {
+    const chosen = G.withConnectors(items(), surface.elements());
+    // Un conector solo no se puede pegar: no se pisa lo que ya había copiado.
+    if (!selected.size && !chosen.length) return;
+    store.clipping = { strokes: [...selected].sort((a, b) => a - b).map(i => ({ raw: drawing.strokes[i].entry.raw, ink: drawing.strokes[i].ink, samples: drawing.strokes[i].samples ??= samples(drawing.strokes[i]) })), elements: structuredClone(chosen) };
+  }
+  const remove = () => commit(selected.size ? { removed: new Set(selected) } : null, [...picked]);
+  /** Pone una copia de `clip` movida `by`, en un paso, y la deja elegida. */
+  async function place(clip, by) {
+    // Una libreta cifrada acepta la escritura, no objetos.
+    const elements = vaultOf(store.lib, store.lib.pages[pageID]) ? [] : clip.elements;
+    const copies = G.pasted(elements, pageID, by, { id: M.uuid, stamp: () => M.newStamp(device()), now: M.now() });
+    for (const e of copies) { e.stamp.isDeleted = true; store.lib.elements[e.id] = e; }
+    const before = drawing.strokes.length;
+    if (!copies.length && !clip.strokes.length) return;
+    await commit(clip.strokes.length ? { grafts: clip.strokes.map(s => ({ raw: s.raw, ink: s.ink, matrix: G.moveBy(by.x, by.y), copy: true })) } : null, copies.map(e => e.id));
+    select(Array.from({ length: drawing.strokes.length - before }, (_, i) => before + i), copies.filter(e => !e.ends).map(e => e.id));
+  }
+  /** Lo copiado, centrado donde se diga o en medio de lo que se ve. */
+  async function paste(spot) {
+    const clip = store.clipping;
+    if (!clip) return;
+    const area = G.union([...clip.strokes.map(s => strokeBox(s)), ...(vaultOf(store.lib, store.lib.pages[pageID]) ? [] : clip.elements.map(G.covered))].filter(Boolean));
+    if (!area) return;
+    if (!spot) {
+      const r = live.getBoundingClientRect(), v = root.parentElement.getBoundingClientRect();
+      spot = at({ clientX: (Math.max(r.left, v.left) + Math.min(r.right, v.right)) / 2, clientY: (Math.max(r.top, v.top) + Math.min(r.bottom, v.bottom)) / 2 });
+    }
+    const wanted = { x: spot.x - area.width / 2, y: spot.y - area.height / 2, width: area.width, height: area.height };
+    const back = G.shift(wanted, surface.sheet ? { width: surface.width, height: surface.height } : undefined);
+    await place(clip, { x: wanted.x + back.x - area.x, y: wanted.y + back.y - area.y });
+  }
+  function duplicate() {
+    const clip = { strokes: [...selected].sort((a, b) => a - b).map(i => ({ raw: drawing.strokes[i].entry.raw, ink: drawing.strokes[i].ink })), elements: structuredClone(G.withConnectors(items(), surface.elements())) };
+    return place(clip, { x: 24, y: 24 });
+  }
+
+  /** El contorno de lo elegido mientras se arrastra, ya transformado. */
+  function ghost(matrix) {
+    const ctx = live.getContext('2d');
+    ctx.clearRect(0, 0, width, height);
+    ctx.save();
+    ctx.transform(...matrix);
+    for (const i of selected) drawStroke(ctx, drawing.strokes[i], shade());
+    ctx.strokeStyle = '#007aff'; ctx.setLineDash([5, 4]);
+    for (const e of items()) {
+      ctx.save();
+      ctx.translate(e.x + e.width / 2, e.y + e.height / 2);
+      ctx.rotate((e.angle ?? 0) * Math.PI / 180);
+      ctx.strokeRect(-e.width / 2, -e.height / 2, e.width, e.height);
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+  /** `kind`: 'move', 'turn' o el número de la esquina que se arrastra. */
+  function grab(event, kind, box, frame) {
+    if (event.button !== 0 || !event.isPrimary) return;
+    event.preventDefault(); event.stopPropagation();
+    const node = event.currentTarget;
+    node.setPointerCapture(event.pointerId);
+    const from = at(event), center = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    const corners = [[0, 0], [1, 0], [1, 1], [0, 1]].map(([u, v]) => ({ x: box.x + u * box.width, y: box.y + v * box.height }));
+    let result = null;
+    dragging = () => { result = null; lifted = false; redraw(); live.getContext('2d').clearRect(0, 0, width, height); };
+    const move = m => {
+      if (!dragging) return;
+      const p = at(m), dx = p.x - from.x, dy = p.y - from.y;
+      if (!result && Math.hypot(dx, dy) * scale() <= 3) return;
+      if (kind === 'move') result = { matrix: G.moveBy(dx, dy), change: e => ({ ...e, x: e.x + dx, y: e.y + dy }) };
+      else if (kind === 'turn') {
+        const angle = G.turnAngle(center, from, p);
+        result = { matrix: G.turnAbout(center, angle), change: e => G.turnedElement(e, angle, center) };
+      } else {
+        // El dedo cuenta desde la esquina, aunque se haya agarrado un poco fuera.
+        const anchor = corners[(kind + 2) % 4], corner = corners[kind];
+        const factor = G.scaleFactor(anchor, corner, { x: corner.x + dx, y: corner.y + dy });
+        result = { matrix: G.scaleAbout(anchor, factor), change: e => G.scaledElement(e, factor, anchor) };
+      }
+      if (!lifted) { lifted = true; redraw(); }
+      ghost(result.matrix);
+      // El marco acompaña: los mismos cambios, en píxeles de pantalla.
+      const [a, b, c, d, tx, ty] = result.matrix, z = scale(), left = parseFloat(frame.style.left), top = parseFloat(frame.style.top);
+      Object.assign(frame.style, { transformOrigin: `${-left}px ${-top}px`, transform: `matrix(${a},${b},${c},${d},${tx * z},${ty * z})` });
     };
-    const bar = h('div', { class: 'selection-bar', style: `left:${first.x * scale()}px;top:${Math.max(0, first.y * scale() - 44)}px` },
-      h('button', { onclick: duplicate }, t('Duplicate')),
-      selected.size ? h('button', { onclick: () => { close(); commit({ removed: new Set(selected), added: [...selected].map(i => ({ ...moved(drawing.strokes[i], 0, 0), ink: ink() })) }); } }, es('Color actual', 'Current color')) : '',
-      picked.size > 1 ? h('button', { onclick: e => menu(e, [
+    const done = async m => {
+      for (const type of ['pointermove', 'pointerup', 'pointercancel']) node.removeEventListener(type, type === 'pointermove' ? move : done);
+      if (!dragging) return;
+      const applied = m.type === 'pointerup' ? result : null;
+      dragging = null; lifted = false;
+      live.getContext('2d').clearRect(0, 0, width, height);
+      if (applied) await transform(applied.matrix, applied.change);
+      else { frame.style.transform = ''; redraw(); }
+    };
+    node.addEventListener('pointermove', move);
+    node.addEventListener('pointerup', done);
+    node.addEventListener('pointercancel', done);
+  }
+
+  function selectionBar(tool = tools.tool) {
+    dropFrame();
+    const box = selected.size || picked.size ? chosenBox() : null;
+    if (!box) return;
+    madeWith = tool;
+    // Un conector sigue a sus cajas: solo se puede borrar.
+    const loose = selected.size || items().some(e => !e.ends);
+    const z = scale(), margin = 8;
+    const frame = h('div', { class: 'selection-frame', style: `left:${box.x * z - margin}px;top:${box.y * z - margin}px;width:${box.width * z + 2 * margin}px;height:${box.height * z + 2 * margin}px` });
+    frame.addEventListener('pointerdown', e => loose ? grab(e, 'move', box, frame) : e.stopPropagation());
+    frame.addEventListener('contextmenu', e => { dragging?.(); dragging = null; canvasMenu(e); });
+    const handle = (kind, name, title) => { const n = h('i', { class: 'handle ' + name, title }); n.addEventListener('pointerdown', e => grab(e, kind, box, frame)); return n; };
+    const above = box.y * z - margin >= 44;
+    if (full && loose) frame.append(...['nw', 'ne', 'se', 'sw'].map((name, i) => handle(i, name, t('Resize'))), handle('turn', 'turn' + (above ? '' : ' far'), t('Rotate')));
+    const button = (label, action, more) => h('button', { ...more, onclick: action }, label);
+    const bar = h('div', { class: 'selection-bar' },
+      full && loose ? [button(t('Cut'), () => { copy(); remove(); }), button(t('Copy'), () => { copy(); toast(t('Copy') + ' ✓'); selectionBar(madeWith); }), store.clipping ? button(t('Paste'), () => paste()) : ''] : '',
+      loose ? button(t('Duplicate'), duplicate) : '',
+      selected.size ? button(es('Color actual', 'Current color'), () => commit({ removed: new Set(selected), added: [...selected].map(i => ({ ...moved(drawing.strokes[i], 0, 0), ink: ink() })) })) : '',
+      items().filter(e => !e.ends).length > 1 ? button(es('Alinear', 'Align'), e => menu(e, [
         ['left', es('Izquierda', 'Left')], ['center', es('Centro', 'Center')], ['right', es('Derecha', 'Right')], ['top', es('Arriba', 'Top')], ['middle', es('Medio', 'Middle')], ['bottom', es('Abajo', 'Bottom')],
-        ...(picked.size > 2 ? [['spreadX', es('Distribuir a lo ancho', 'Distribute Horizontally')], ['spreadY', es('Distribuir a lo alto', 'Distribute Vertically')]] : []),
-      ].map(([v, label]) => ({ label, action: () => align(v) }))) }, es('Alinear', 'Align')) : '',
-      h('button', { class: 'danger', onclick: () => { close(); commit(selected.size ? { removed: new Set(selected) } : null, [...picked]); } }, t('Delete')));
-    root.append(bar);
+        ...(items().filter(e => !e.ends).length > 2 ? [['spreadX', es('Distribuir a lo ancho', 'Distribute Horizontally')], ['spreadY', es('Distribuir a lo alto', 'Distribute Vertically')]] : []),
+      ].map(([v, label]) => ({ label, action: () => align(v) })))) : '',
+      button(t('Delete'), remove, { class: 'danger' }));
+    root.append(frame, bar);
+    // Encima del marco; si no cabe, debajo del tirador de giro.
+    const bottom = (box.y + box.height) * z + margin;
+    Object.assign(bar.style, { left: Math.max(0, Math.min(box.x * z - margin, width * z - bar.offsetWidth)) + 'px', top: (above ? box.y * z - margin - 40 : bottom + (full && loose ? 46 : 8)) + 'px' });
   }
 
   let joining = null;
@@ -524,16 +651,24 @@ export function inkSurface(pageID, surface, mode) {
     }
   }
   function refresh(next) {
+    // Con otro dibujo, otra herramienta u otro modo, lo elegido ya no vale.
+    if (next || !mode.draw || mode.arrange || (madeWith && madeWith !== tools.tool)) { closeSelection(); madeWith = null; }
     if (next) drawing = next;
     root.classList.toggle('drawing', mode.draw && !mode.arrange);
     root.classList.toggle('arranging', !!mode.arrange);
     size(); redraw(); showElements(); showRuler();
+    if (selected.size || picked.size) selectionBar(madeWith);
     loadLayers().catch(e => console.error(e));
   }
   // Mantener presionado (o botón derecho) abre las herramientas.
-  live.addEventListener('contextmenu', e => { points = loop = null; live.getContext('2d').clearRect(0, 0, width, height); quickMenu(e, () => step(undoStack, redoStack), () => step(redoStack, undoStack)); });
+  function canvasMenu(e) {
+    points = loop = null; live.getContext('2d').clearRect(0, 0, width, height);
+    const spot = at(e);
+    quickMenu(e, () => step(undoStack, redoStack), () => step(redoStack, undoStack), full && store.clipping ? [{ label: t('Paste'), action: () => paste(spot) }] : []);
+  }
+  live.addEventListener('contextmenu', canvasMenu);
   requestAnimationFrame(() => refresh());
-  return { root, refresh, undo: () => step(undoStack, redoStack), redo: () => step(redoStack, undoStack), get drawing() { return drawing; },
+  return { root, refresh, paste: full ? paste : null, undo: () => step(undoStack, redoStack), redo: () => step(redoStack, undoStack), get drawing() { return drawing; },
     async exportPNG(background = '#fff') {
       const out = document.createElement('canvas');
       out.width = width * 2; out.height = height * 2;

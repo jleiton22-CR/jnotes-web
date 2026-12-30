@@ -165,11 +165,11 @@ function strokeEntry(points, inkIndex, sequence, replica) {
     .int(4, inkIndex).data(5, path).data(6, sub(x => box.forEach((n, i) => x.float(i + 1, n)))));
 }
 
-/** Mueve un trazo cambiando solo su transformación: puntos, máscara del borrador y demás quedan intactos. */
-function shifted(raw, [dx, dy]) {
+/** Mueve, escala o gira un trazo cambiando solo su transformación: puntos, máscara del borrador y demás quedan intactos. */
+function transformed(raw, [a, b, c, d, dx, dy]) {
   const stroke = parseMessage(parseMessage(raw)[0].value);
-  const transform = get(stroke, 7) ? floats(get(stroke, 7)) : [1, 0, 0, 1, 0, 0];
-  transform[4] += dx; transform[5] += dy;
+  const [p, q, r, s, tx, ty] = get(stroke, 7) ? floats(get(stroke, 7)) : [1, 0, 0, 1, 0, 0];
+  const transform = [a * p + c * q, b * p + d * q, a * r + c * s, b * r + d * s, a * tx + c * ty + dx, b * tx + d * ty + dy];
   const floatsAt = (field, values) => sub(w => w.data(field, sub(x => values.forEach((v, i) => x.float(i + 1, v)))));
   const parts = [];
   let placed = false;
@@ -177,7 +177,11 @@ function shifted(raw, [dx, dy]) {
   for (const f of stroke) {
     if (f.field === 7) { place(); continue; }
     if (f.field > 7) place();
-    if (f.field === 6) { const [x, y, w, h] = floats(f.value); parts.push(floatsAt(6, [x + dx, y + dy, w, h])); } else parts.push(f.raw);
+    if (f.field !== 6) { parts.push(f.raw); continue; }
+    const [x, y, w, h] = floats(f.value);
+    const corners = [[x, y], [x + w, y], [x, y + h], [x + w, y + h]].map(([u, v]) => apply([a, b, c, d, dx, dy], u, v));
+    const xs = corners.map(k => k[0]), ys = corners.map(k => k[1]);
+    parts.push(floatsAt(6, [Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)]));
   }
   place();
   return sub(w => w.data(5, sub(x => parts.forEach(part => x.bytes(part)))));
@@ -187,7 +191,7 @@ function shifted(raw, [dx, dy]) {
  * Nuevo dibujo a partir de otro: conserva los trazos cuyo índice no está en `removed`
  * y añade `added` = [{ink: {type, color, alpha}, points}].
  */
-export function encodeDrawing(drawing, { removed = new Set(), added = [], move = new Map(), grafts = [], turn = 0 } = {}) {
+export function encodeDrawing(drawing, { removed = new Set(), added = [], move = new Map(), change = new Map(), grafts = [], turn = 0 } = {}) {
   const fields = drawing.fields;
   const replicas = fields.filter(f => f.field === 2).map(f => f.value);
   if (!replicas.length) replicas.push(new Uint8Array(16), randomID());
@@ -196,7 +200,7 @@ export function encodeDrawing(drawing, { removed = new Set(), added = [], move =
   while (versions.length < 2) versions.push([0, versions.length, 0]);
   const inks = [...drawing.inks];
   const inkFields = fields.filter(f => f.field === 4).map(f => f.raw);
-  const kept = drawing.strokes.map((s, i) => (removed.has(i) ? null : turn ? turned(s.entry.raw, turn) : move.has(i) ? shifted(s.entry.raw, move.get(i)) : s.entry.raw)).filter(Boolean);
+  const kept = drawing.strokes.map((s, i) => (removed.has(i) ? null : turn ? turned(s.entry.raw, turn) : move.has(i) ? transformed(s.entry.raw, [1, 0, 0, 1, ...move.get(i)]) : change.has(i) ? transformed(s.entry.raw, change.get(i)) : s.entry.raw)).filter(Boolean);
   let sequence = Math.max(drawing.strokes.length, versions[1][0]);
   const fresh = added.map(stroke => {
     let index = inks.findIndex(i => sameInk(i, stroke.ink));
@@ -206,7 +210,7 @@ export function encodeDrawing(drawing, { removed = new Set(), added = [], move =
   const copies = grafts.map(graft => {
     let index = inks.findIndex(i => sameInk(i, graft.ink));
     if (index < 0) { index = inks.push(graft.ink) - 1; inkFields.push(sub(w => w.data(4, inkEntry(graft.ink)))); }
-    return grafted(graft.raw, index, sequence++, graft.dy);
+    return grafted(graft, index, sequence++);
   });
   versions[1] = [sequence, 1, Math.max(sequence, versions[1][2])];
   const out = new Writer().bytes(Uint8Array.from(HEADER));
@@ -238,13 +242,22 @@ function turned(raw, height) {
   return sub(w => w.data(5, sub(x => parts.forEach(part => x.bytes(part)))));
 }
 
-/** El trazo de otro dibujo, `dy` más abajo, con la tinta y el orden que le tocan aquí. Conserva la máscara del borrador. */
-function grafted(raw, inkIndex, sequence, dy) {
+/**
+ * El trazo de otro dibujo (`dy` más abajo, o según `matrix`), con la tinta y el orden que le tocan aquí.
+ * Conserva la máscara del borrador. Con `copy` es un trazo nuevo, con su identidad y su fecha.
+ */
+function grafted({ raw, dy = 0, matrix = [1, 0, 0, 1, 0, dy], copy }, inkIndex, sequence) {
   const parts = [];
-  for (const f of parseMessage(parseMessage(shifted(raw, [0, dy]))[0].value)) {
-    if (f.field === 2) parts.push(sub(w => w.data(2, sub(x => x.int(1, sequence).int(2, 1).int(3, sequence + 1)))));
+  for (const f of parseMessage(parseMessage(transformed(raw, matrix))[0].value)) {
+    if (f.field === 1 && copy) parts.push(sub(w => w.data(1, randomID())));
+    else if (f.field === 2) parts.push(sub(w => w.data(2, sub(x => x.int(1, sequence).int(2, 1).int(3, sequence + 1)))));
     else if (f.field === 3) parts.push(sub(w => w.data(3, sub(x => x.int(1, 0).int(2, 1).int(3, 0)))));
     else if (f.field === 4) parts.push(sub(w => w.int(4, inkIndex)));
+    else if (f.field === 5 && copy) parts.push(sub(w => w.data(5, sub(x => parseMessage(f.value).forEach(g => {
+      if (g.field === 1) x.data(1, randomID());
+      else if (g.field === 2) x.double(2, now() + sequence / 1000);
+      else x.bytes(g.raw);
+    })))));
     else parts.push(f.raw);
   }
   return sub(w => w.data(5, sub(x => parts.forEach(part => x.bytes(part)))));

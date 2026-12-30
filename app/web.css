@@ -66,3 +66,28 @@ body.buy { font: 16px system-ui; color-scheme: light dark; max-width: 32rem; mar
 /* El icono junto al nombre. */
 #sidebar header h1 { display: flex; align-items: center; gap: 8px; }
 #sidebar header h1::before { content: ""; width: 30px; height: 30px; flex: none; background: url(src/ui/icon.png) center / contain no-repeat; }
+
+/* Fila de la cuenta e interruptor claro/oscuro. */
+.top-bar { display: flex; align-items: center; gap: 8px; padding: 10px 12px 0; }
+.top-bar .account-bar { padding: 0; flex: 1; min-width: 0; }
+#main .toolbar:has(> input.search) > button.theme-switch { flex: none; box-sizing: border-box; width: 52px; height: 30px; margin-left: 4px; min-width: 0; min-height: 0; padding: 2px; border: 1px solid var(--line); border-radius: 999px; background: var(--fill); cursor: pointer; display: flex; }
+#main .theme-switch span { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 14px; line-height: 1; background: var(--bg); color: var(--fg); box-shadow: 0 1px 3px #0005; transition: transform .15s; }
+#main .theme-switch[aria-checked=true] span { transform: translateX(22px); }
+
+/* La fila de arriba: misma altura y una sola línea de lado a lado. */
+#sidebar .top-bar, #main .toolbar:has(> input.search) { box-sizing: border-box; min-height: 57px; padding-top: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+#sidebar .top-bar .account-bar .user { width: 100%; }
+#main .toolbar:has(> input.search) { gap: 8px; padding-left: 16px; padding-right: 16px; }
+#main .toolbar:has(> input.search) > button { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 12px; border: 1px solid var(--line); border-radius: 9px; }
+#main .toolbar:has(> input.search) > button.primary { border-color: var(--accent); }
+#main .toolbar > input.search { box-sizing: border-box; height: 34px; border-radius: 9px; }
+.ico { width: 16px; height: 16px; flex: none; background: currentColor; mask: var(--ico) center / contain no-repeat; }
+.ico.quick { --ico: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M12%2020h9M16.5%203.5a2.1%202.1%200%200%201%203%203L7%2019l-4%201%201-4Z%27%2F%3E%3C%2Fsvg%3E"); }
+.ico.import { --ico: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M12%203v12m-5-5%205%205%205-5M5%2021h14%27%2F%3E%3C%2Fsvg%3E"); }
+.ico.sort { --ico: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M7%204v16m-4-4%204%204%204-4M17%2020V4m-4%204%204-4%204%204%27%2F%3E%3C%2Fsvg%3E"); }
+#main .toolbar:has(> input.search) > .grow { flex: 100 1 0; }
+#main .toolbar > input.search { flex: 1 1 110px; min-width: 0; max-width: 240px; }
+
+/* Sin cuenta: pantalla de entrada a toda página. */
+.web-block.gate { z-index: 1000; font: 15px system-ui; }
+.web-block.gate dialog.account.welcome { position: static; margin: 0; max-height: 90vh; overflow: auto; border: 1px solid #8884; }

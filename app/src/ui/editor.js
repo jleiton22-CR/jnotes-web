@@ -253,7 +253,7 @@ export function pageEditor(pageID, back) {
     if (!p.isBoard && sheetPoints(p.sheet)) surface.root.classList.add('sheet');
     if (p.isBoard && !p.inkID) requestAnimationFrame(() => scroll.scrollTo(3600, 3700));
     const bar = toolPalette(() => { mode.arrange = false; surface.refresh(); }, () => [surface],
-      h('button', { title: t('Insert'), onclick: e => menu(e, addMenu(pageID, insertionPoint, () => { mode.arrange = true; build(); }, () => { writing = false; build(); })) }, '⊕', h('small', null, t('Insert'))));
+      h('button', { title: t('Insert'), onclick: e => menu(e, [store.clipping && { label: t('Paste'), action: () => surface.paste() }, ...addMenu(pageID, insertionPoint, () => { mode.arrange = true; build(); }, () => { writing = false; build(); })].filter(Boolean)) }, '⊕', h('small', null, t('Insert'))));
     if (!vaultOf(store.lib, p)) bar.append(h('button', { class: writingOn ? 'on' : '', title: t('Layers'), onclick: e => menu(e, layersMenu(pageID, build)) }, '❏'));
     const zoom = h('input', { type: 'range', class: 'zoom', min: 0.25, max: 3, step: 0.05, value: zoomed, title: t('Zoom Window'), oninput: e => { zoomed = +e.target.value; surface.refresh(); } });
     bar.append(zoom);

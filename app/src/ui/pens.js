@@ -36,9 +36,11 @@ function slider(label, shown, input, change) {
 }
 
 /** El menú que sale al mantener presionado (o con el botón derecho) sobre la página. */
-export function quickMenu(event, undo, redo) {
+export function quickMenu(event, undo, redo, extra = []) {
   const ink = PENS[tools.tool];
   menu(event, [
+    ...extra,
+    extra.length && '-',
     ...visible().map(([id, icon, label]) => ({ label: icon + ' ' + t(label), checked: tools.tool === id, action: () => set(() => { tools.tool = id; }) })),
     ink && '-',
     ink && { label: t('Color'), items: PALETTE.map(c => ({ label: '⬤ ' + c, color: c, checked: tools.color === c, action: () => set(() => { tools.color = c; }) })) },

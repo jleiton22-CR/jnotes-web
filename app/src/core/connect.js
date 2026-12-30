@@ -1,4 +1,5 @@
 // Port de Connect.swift y ShapeHit (Toolbox.swift): conectores, guías, punta del lápiz y tamaños de hoja.
+import { covered } from './selection.js';
 const boxOf = e => ({ x: e.x, y: e.y, width: e.width, height: e.height });
 
 function anchor(b, side) {
@@ -18,7 +19,8 @@ export function connectorPath(a, b) {
 }
 /** Marco y texto "elbow x1 y1 x2 y2…" (fracciones del marco), como los guarda el Mac. */
 export function connectorShape(a, b) {
-  const points = connectorPath(a, b), xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+  // Una caja girada se une por el borde de la caja recta que la envuelve.
+  const points = connectorPath(covered(a), covered(b)), xs = points.map(p => p[0]), ys = points.map(p => p[1]);
   const left = Math.min(...xs), top = Math.min(...ys);
   const width = Math.max(Math.max(...xs) - left, 1), height = Math.max(Math.max(...ys) - top, 1);
   return { x: left, y: top, width, height, shape: 'elbow ' + points.map(([x, y]) => ((x - left) / width).toFixed(4) + ' ' + ((y - top) / height).toFixed(4)).join(' ') };

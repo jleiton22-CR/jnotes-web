@@ -13,6 +13,7 @@ export const store = {
   settings: {},
   keys: new Map(), // id de libreta o sección → claves abiertas
   unlocked: new Set(), // candados (no cifran)
+  clipping: null, // lo cortado o copiado con el lazo, mientras la app esté abierta
   status: '', lastSync: null, syncing: false, readOnly: false,
   listeners: new Set(),
 };
@@ -176,6 +177,8 @@ export async function lockVault(id) {
   // Lo guardado ya está cifrado: se vuelve a leer y lo abierto desaparece de la memoria.
   const stored = M.decodeLibrary(await jn.readData('library.json'));
   store.keys.delete(id);
+  // Lo copiado de una libreta cerrada no debe sobrevivir al candado.
+  store.clipping = null;
   await V.unsealing(stored, [...store.keys.values()].flat(), keepInk);
   store.lib = stored;
   emit();

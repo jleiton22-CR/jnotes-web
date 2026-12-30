@@ -43,6 +43,7 @@ export const helpTopics = () => [
   ], picture('escribir'), true],
   ['➰', es('Seleccionar lo escrito', 'Selecting Handwriting'), [
     es('Elige el lazo y rodea trazos u objetos.', 'Choose the lasso and circle strokes or objects.'),
+    es('Con lo elegido puedes cortar, copiar, pegar y duplicar; las esquinas cambian el tamaño y el tirador lo gira. Para pegar en otra página, mantén pulsado donde lo quieras o usa Insertar.', 'With a selection you can cut, copy, paste and duplicate; the corners resize it and the round grip turns it. To paste on another page, press and hold where you want it, or use Insert.'),
     es('Aparecen «Duplicar», color, alinear y «Eliminar»; arrastra la selección para moverla.', 'You get “Duplicate”, color, align and “Delete”; drag the selection to move it.'),
     es('En el engranaje eliges lazo libre o rectángulo, y qué selecciona.', 'The gear switches between free and rectangle lasso, and what it selects.'),
   ], picture('seleccionar')],
