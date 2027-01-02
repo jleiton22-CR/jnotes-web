@@ -1,5 +1,5 @@
 // Cuenta y J Notes Pro en la web: inicio de sesión con Supabase (Apple, Google o Microsoft, con PKCE)
-// y la compra, que anota el webhook de Paddle. Las notas no pasan por aquí: siguen en este equipo.
+// y la compra, que anota el webhook de Polar o de Paddle. Las notas no pasan por aquí: siguen en este equipo.
 // El bloqueo vive en el navegador: quien edite el código puede saltárselo.
 (() => {
 'use strict';
@@ -125,7 +125,7 @@ const providers = () => configured
   ? [['apple', 'Apple'], ['google', 'Google'], ['azure', 'Microsoft (Windows)']].filter(([id]) => enabled?.[id] !== false).map(([id, name]) =>
     iconButton(id, say(`Continuar con ${name}`, `Continue with ${name}`), { className: `sso ${id}`, onclick: () => signIn(id) }))
   : [el('p', { textContent: say('El inicio de sesión todavía no está activado.', 'Sign in is not set up yet.') })];
-const canBuy = !!(config.paddleToken && config.paddlePrice);
+const canBuy = !!(config.polarCheckout || (config.paddleToken && config.paddlePrice));
 /** Pantalla de entrada: logotipo, título, accesos, qué guarda la cuenta y el cambio entre entrar y crear. */
 function ask(up) {
   dialog(up ? say('Crea tu cuenta', 'Create your account') : say('Inicia sesión en J Notes', 'Sign in to J Notes'),
@@ -176,8 +176,8 @@ function claim() {
 }
 
 function offer() {
-  const note = el('p', { textContent: say('Asistente, resúmenes y preguntas a tus notas, traducción, cifrado de libretas, tablas, mapas mentales y diagramas, capas, temas parecidos y diez plantillas. El asistente y los resúmenes necesitan Ollama instalado en tu equipo. US$14.99, una sola vez, para la web. No incluye las apps de Apple.',
-    'Assistant, summaries and questions to your notes, translation, notebook encryption, tables, mind maps and diagrams, layers, similar topics and ten templates. The assistant and summaries need Ollama installed on your computer. US$14.99 once, for the web. Apple apps not included.') });
+  const note = el('p', { textContent: say('Asistente, resúmenes y preguntas a tus notas, traducción, cifrado de libretas, tablas, mapas mentales y diagramas, capas, temas parecidos y diez plantillas. El asistente, los resúmenes y la traducción necesitan Ollama instalado en tu equipo y que permita esta página. US$14.99, una sola vez, para la web. No incluye las apps de Apple.',
+    'Assistant, summaries and questions to your notes, translation, notebook encryption, tables, mind maps and diagrams, layers, similar topics and ten templates. The assistant, summaries and translation need Ollama installed on your computer and set to allow this site. US$14.99 once, for the web. Apple apps not included.') });
   if (!session) return dialog('J Notes Pro', note, el('p', { textContent: say('Primero inicia sesión o crea tu cuenta.', 'Sign in or sign up first.') }), ...providers());
   dialog('J Notes Pro', note,
     canBuy ? el('button', { className: 'primary', textContent: say('Comprar Pro', 'Buy Pro'), onclick: () => location.assign('buy.html') })
